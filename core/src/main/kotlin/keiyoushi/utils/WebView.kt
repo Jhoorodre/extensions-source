@@ -23,7 +23,9 @@ import keiyoushi.network.fetch
 import keiyoushi.webview.internal.WebViewGlueBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -693,11 +695,12 @@ private val FONT_EXTENSIONS = listOf(".woff2", ".woff", ".ttf", ".otf")
 
 /**
  * Runs a WebView with [configure], suspending until it calls `resolve`/`reject` or [timeout]
- * elapses. The WebView is torn down whether this returns, throws, or is canceled.
+ * elapses. [timeout] bounds the whole run, a suspending [configure] included, so [configure] must
+ * suspend cancellably. The WebView is torn down whether this returns, throws, or is canceled.
  */
 suspend fun <T> runWebView(
     timeout: Duration = 30.seconds,
-    configure: WebViewScope<T>.() -> Unit,
+    configure: suspend WebViewScope<T>.() -> Unit,
 ): T = withContext(Dispatchers.Main) {
     val deferred = CompletableDeferred<T>()
     val webView = WebView(applicationContext)
@@ -705,11 +708,17 @@ suspend fun <T> runWebView(
     val scope = WebViewScope(webView, deferred)
     webView.webViewClient = ScopeWebViewClient(scope)
     webView.webChromeClient = LoggingWebChromeClient()
+    var configuring: Job? = null
     try {
-        try {
-            scope.configure()
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
+        configuring = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                scope.configure()
+            } catch (e: CancellationException) {
+                if (!isActive) throw e
+                deferred.completeExceptionally(e)
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+            }
         }
         try {
             withTimeout(timeout) {
@@ -719,6 +728,7 @@ suspend fun <T> runWebView(
             throw WebViewTimeoutException(timeout)
         }
     } finally {
+        configuring?.cancel()
         scope.destroyed = true
         runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
         webView.stopLoading()
@@ -736,7 +746,7 @@ suspend fun <T> runWebView(
 fun <T> runWebViewBlocking(
     call: Call,
     timeout: Duration = 30.seconds,
-    configure: WebViewScope<T>.() -> Unit,
+    configure: suspend WebViewScope<T>.() -> Unit,
 ): T {
     check(Looper.myLooper() != Looper.getMainLooper()) {
         "runWebViewBlocking must not be called on the main thread"
