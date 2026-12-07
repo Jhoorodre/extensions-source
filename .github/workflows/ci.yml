@@ -69,9 +69,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
-      # Segredos só existem em push; em pull request o build sai com a chave de debug.
+      # Segredos só existem em push e no disparo manual (workflow_dispatch) na nox; em pull request o build sai com a chave de debug.
       - name: Restore signing key
-        if: github.event_name == 'push'
+        if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/nox' }}
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: echo "$SIGNING_KEY" | base64 -d > signingkey.jks
@@ -98,7 +98,7 @@ jobs:
     name: Publish extension repo
     needs: [plan, build]
     # Publica as extensões que passaram; uma que falhou não segura as outras (o job build fica vermelho do mesmo jeito).
-    if: ${{ always() && needs.plan.result == 'success' && needs.build.result != 'cancelled' && github.event_name == 'push' && github.ref == 'refs/heads/nox' }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.build.result != 'cancelled' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/nox' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -144,7 +144,7 @@ jobs:
     needs: [plan, publish]
     # Depois da publicação, para copiar o APK novo; roda mesmo se o build falhar, para o código não ficar sem backup.
     # Sem o plano não há lista de módulos: o rsync --delete apagaria os módulos do espelho.
-    if: ${{ always() && needs.plan.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/nox' }}
+    if: ${{ always() && needs.plan.result == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/nox' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
