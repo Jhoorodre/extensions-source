@@ -262,3 +262,73 @@ internal fun ParsedChapter.toSChapter(): SChapter = SChapter.create().apply {
     date_upload = this@toSChapter.dateUpload
     scanlator = this@toSChapter.scanlator
 }
+
+@Serializable
+class HomeLatestItemDto(
+    @SerialName("titulo") val title: String = "",
+    @SerialName("url_manga") val mangaUrl: String = "",
+    @SerialName("thumb") val thumb: String? = null,
+)
+
+@Serializable
+class HomeMostReadResponseDto(
+    @SerialName("status") val status: String = "",
+    @SerialName("data") val data: List<HomeMostReadItemDto> = emptyList(),
+)
+
+@Serializable
+class HomeMostReadItemDto(
+    @SerialName("rank") val rank: Int = 0,
+    @SerialName("titulo") val title: String = "",
+    @SerialName("url") val mangaUrl: String = "",
+    @SerialName("thumb") val thumb: String? = null,
+)
+
+internal fun resolveThumbUrl(baseUrl: String, thumb: String?, slug: String): String {
+    val clean = thumb?.trim().orEmpty()
+    return when {
+        clean.startsWith("http://") || clean.startsWith("https://") -> clean
+        clean.isNotEmpty() -> "$baseUrl/${clean.trimStart('/')}"
+        else -> coverUrl(baseUrl, slug)
+    }
+}
+
+internal class HomeMangaEntry(
+    val url: String,
+    val title: String,
+    val thumbnailUrl: String,
+)
+
+internal fun HomeLatestItemDto.toHomeEntry(baseUrl: String): HomeMangaEntry {
+    val slug = normalizeSlug(mangaUrl)
+    return HomeMangaEntry(
+        url = "/obras/$slug/",
+        title = title.trim(),
+        thumbnailUrl = resolveThumbUrl(baseUrl, thumb, slug),
+    )
+}
+
+internal fun HomeMostReadItemDto.toHomeEntry(baseUrl: String): HomeMangaEntry {
+    val slug = normalizeSlug(mangaUrl)
+    return HomeMangaEntry(
+        url = "/obras/$slug/",
+        title = title.trim(),
+        thumbnailUrl = resolveThumbUrl(baseUrl, thumb, slug),
+    )
+}
+
+internal fun HomeLatestItemDto.toSManga(baseUrl: String): SManga = toHomeEntry(baseUrl).let { entry ->
+    SManga.create().apply {
+        url = entry.url
+        title = entry.title
+        thumbnail_url = entry.thumbnailUrl
+    }
+}
+
+internal fun HomeMostReadItemDto.toSManga(baseUrl: String): SManga = toHomeEntry(baseUrl).let { entry ->
+    SManga.create().apply {
+        url = entry.url
+        title = entry.title
+        thumbnail_url = entry.thumbnailUrl
+    }
+}

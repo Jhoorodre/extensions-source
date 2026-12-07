@@ -42,9 +42,13 @@ import kotlin.time.Duration.Companion.seconds
 abstract class SakuraMangas : KeiSource() {
 
     private val csrfLock = Mutex()
+    private val homeCsrfLock = Mutex()
 
     @Volatile
     private var catalogCsrf: String? = null
+
+    @Volatile
+    private var homeCsrf: String? = null
 
     private val workerBridge by lazy { SakuraWorkerBridge(baseUrl, client) }
 
@@ -68,9 +72,67 @@ abstract class SakuraMangas : KeiSource() {
         removeAll("X-Requested-With")
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage = searchCatalog(page = page, order = "3")
+    override suspend fun getPopularManga(page: Int): MangasPage {
+        if (page > 1) return MangasPage(emptyList(), hasNextPage = false)
+        val reqHeaders = headersBuilder()
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+        val resp = client.get(
+            "$baseUrl/dist/sakura/models/home/__.home_maislidos.php",
+            reqHeaders,
+            Fetch.XHR.from("$baseUrl/"),
+        ).parseAs<HomeMostReadResponseDto>()
+        return MangasPage(
+            mangas = resp.data.map { it.toSManga(baseUrl) },
+            hasNextPage = false,
+        )
+    }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = searchCatalog(page = page, order = "1")
+    override suspend fun getLatestUpdates(page: Int): MangasPage {
+        if (page > 1) return MangasPage(emptyList(), hasNextPage = false)
+        val homeUrl = "$baseUrl/"
+        val csrf = ensureHomeCsrf()
+        val reqHeaders = headersBuilder()
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+        val formBody = FormBody.Builder()
+            .add("csrf_home", csrf)
+            .build()
+
+        val resp = client.post(
+            "$baseUrl/dist/sakura/models/home/__.home_ultimo.php",
+            reqHeaders,
+            Fetch.XHR.from(homeUrl),
+            formBody,
+            ensureSuccess = false,
+        )
+
+        val items = if (resp.code == 403 || resp.code == 419) {
+            resp.close()
+            val refreshedCsrf = ensureHomeCsrf(forceRefresh = true)
+            val retryBody = FormBody.Builder()
+                .add("csrf_home", refreshedCsrf)
+                .build()
+            client.post(
+                "$baseUrl/dist/sakura/models/home/__.home_ultimo.php",
+                reqHeaders,
+                Fetch.XHR.from(homeUrl),
+                retryBody,
+            ).parseAs<List<HomeLatestItemDto>>()
+        } else {
+            if (!resp.isSuccessful) {
+                val code = resp.code
+                resp.close()
+                throw HttpException(code)
+            }
+            resp.parseAs<List<HomeLatestItemDto>>()
+        }
+
+        return MangasPage(
+            mangas = items.map { it.toSManga(baseUrl) },
+            hasNextPage = false,
+        )
+    }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage = searchCatalog(
         page = page,
@@ -347,6 +409,23 @@ abstract class SakuraMangas : KeiSource() {
         }
     }
 
+    private suspend fun ensureHomeCsrf(forceRefresh: Boolean = false): String {
+        if (!forceRefresh) {
+            homeCsrf?.let { return it }
+        }
+        return homeCsrfLock.withLock {
+            if (!forceRefresh) {
+                homeCsrf?.let { return@withLock it }
+            }
+            val doc = client.get("$baseUrl/", Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).asJsoup()
+            val token = doc.selectFirst("meta[csrf-token]")?.attr("csrf-token")?.takeIf(String::isNotBlank)
+                ?: doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf(String::isNotBlank)
+                ?: throw HttpException(403)
+            homeCsrf = token
+            token
+        }
+    }
+
     private suspend fun openMangaContext(slug: String): MangaContext {
         val cleanSlug = normalizeSlug(slug)
         val pageUrl = "$baseUrl/obras/$cleanSlug/"
@@ -362,11 +441,11 @@ abstract class SakuraMangas : KeiSource() {
         val challenge = doc.selectFirst("meta[name=header-challenge]")?.attr("content")?.takeIf(String::isNotBlank)
             ?: throw HttpException(403)
         val h1 = parseHydraChallengeJson(challenge)?.parseAs<HydraChallengeDto>()
-            ?: throw HttpException(403)
+            ?: throw HttpException(502)
 
         val hydraSrc = fetchScript("$baseUrl/dist/sakura/__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl)
         val proof = workerBridge.solveHydra(hydraSrc, "${h1.workerFile}.js", challenge, h1.algorithm, ua)
-            ?: throw HttpException(403)
+            ?: throw HttpException(502)
 
         return MangaContext(
             slug = cleanSlug,
@@ -464,7 +543,7 @@ abstract class SakuraMangas : KeiSource() {
 
     companion object {
         private const val CATALOG_PAGE_SIZE = 20
-        private const val CHAPTER_PAGE_SIZE = 100
+        private const val CHAPTER_PAGE_SIZE = 50
         private const val MAX_CACHED_CHAPTERS = 32
 
         private const val MANGA_VERIFY_KEY_1 = "927c3574-4702-4ede-9d4b-70cc2d66b09b"
