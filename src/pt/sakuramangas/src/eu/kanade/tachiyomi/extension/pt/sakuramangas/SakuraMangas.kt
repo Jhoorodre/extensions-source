@@ -1,0 +1,468 @@
+package eu.kanade.tachiyomi.extension.pt.sakuramangas
+
+import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.network.rateLimit
+import keiyoushi.source.KeiSource
+import keiyoushi.utils.asJsoup
+import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonString
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.CacheControl
+import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.util.Base64
+import java.util.Collections
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+@Source
+abstract class SakuraMangas : KeiSource() {
+
+    private val csrfLock = Mutex()
+
+    @Volatile
+    private var catalogCsrf: String? = null
+
+    private val workerBridge by lazy { SakuraWorkerBridge(baseUrl, client) }
+
+    // Bounded LRU holding per-chapter decryption keys and poly-auth headers for active readers.
+    private val chapterMediaCache: MutableMap<Long, ChapterMediaContext> = Collections.synchronizedMap(
+        object : LinkedHashMap<Long, ChapterMediaContext>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ChapterMediaContext>?): Boolean = size > MAX_CACHED_CHAPTERS
+        },
+    )
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this
+        .rateLimit(3, 1.seconds, 300.milliseconds)
+        .addInterceptor(::pageDecryptInterceptor)
+
+    override suspend fun getPopularManga(page: Int): MangasPage = searchCatalog(page = page, order = "3")
+
+    override suspend fun getLatestUpdates(page: Int): MangasPage = searchCatalog(page = page, order = "1")
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage = searchCatalog(
+        page = page,
+        query = query,
+        order = filters.firstInstanceOrNull<SortFilter>()?.value ?: "3",
+        status = filters.firstInstanceOrNull<StatusFilter>()?.value.orEmpty(),
+        demography = filters.firstInstanceOrNull<DemographyFilter>()?.value.orEmpty(),
+    )
+
+    override fun getFilterList(data: kotlinx.serialization.json.JsonElement?): FilterList = FilterList(
+        SortFilter(),
+        StatusFilter(),
+        DemographyFilter(),
+    )
+
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        val slug = url.pathSegments.takeIf { it.firstOrNull() == "obras" }?.getOrNull(1)?.takeIf(String::isNotBlank)
+            ?: return null
+        val ctx = openMangaContext(slug)
+        return fetchMangaInfo(ctx).toSManga(baseUrl, ctx.slug, ctx.mangaId)
+    }
+
+    override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val ctx = openMangaContext(normalizeSlug(manga.url))
+        return coroutineScope {
+            val detailsDeferred = if (fetchDetails) async { fetchMangaInfo(ctx).toSManga(baseUrl, ctx.slug, ctx.mangaId) } else null
+            val chaptersDeferred = if (fetchChapters) async { fetchAllChapters(ctx) } else null
+            SMangaUpdate(
+                manga = detailsDeferred?.await() ?: manga,
+                chapters = chaptersDeferred?.await() ?: chapters,
+            )
+        }
+    }
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val normPath = normalizeChapterPath(chapter.url)
+        val pageUrl = "$baseUrl$normPath/"
+        val pageResp = client.get(pageUrl, Fetch.DOCUMENT, CacheControl.FORCE_NETWORK)
+        val ua = pageResp.sentUserAgent()
+        val doc = pageResp.asJsoup()
+
+        val csrf = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf(String::isNotBlank)
+            ?: return emptyList()
+        val challenge = doc.selectFirst("meta[name=header-challenge]")?.attr("content")?.takeIf(String::isNotBlank)
+            ?: return emptyList()
+        val serverNow = doc.selectFirst("meta[name=server-now]")?.attr("content")?.toLongOrNull()
+            ?: Clock.System.now().epochSeconds
+        val chapterIdStr = doc.selectFirst("meta[chapter-id]")?.attr("chapter-id")?.takeIf(String::isNotBlank)
+            ?: return emptyList()
+        val chapterId = chapterIdStr.toLongOrNull() ?: return emptyList()
+        val token = doc.selectFirst("meta[token]")?.attr("token")?.takeIf(String::isNotBlank)
+            ?: return emptyList()
+        val subtoken = doc.selectFirst("meta[subtoken]")?.attr("subtoken")?.takeIf(String::isNotBlank)
+            ?: return emptyList()
+        val polyRaw = doc.selectFirst("meta[name=poly-auth]")?.attr("content")
+        val polyHeaders = decodeV4(polyRaw)?.parseAs<PolyAuthDto>()?.toHeaderMap().orEmpty()
+
+        val h1 = parseHydraChallengeJson(challenge)?.parseAs<HydraChallengeDto>() ?: return emptyList()
+        val kaguyaFile = h1.kaguyaWorker?.takeIf(String::isNotBlank) ?: return emptyList()
+
+        val (hydraSrc, kaguyaSrc) = coroutineScope {
+            val h = async { fetchScript("$baseUrl/dist/sakura/__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl) }
+            val k = async { fetchScript("$baseUrl/dist/sakura/__kaguya/$kaguyaFile.js?transport=3", pageUrl) }
+            h.await() to k.await()
+        }
+
+        val signalKey = "kaguya14-signal-v2:$subtoken:$chapterIdStr:$token"
+        val signalJson = ClientSignalDto(
+            cid = chapterId,
+            ts = serverNow + 2L,
+            forceCaptcha = false,
+            reason = "normal",
+            count = 0,
+            touchPrimary = false,
+        ).toJsonString()
+
+        val (proof, signalInner) = workerBridge.prepareChapterRead(
+            hydraSrc = hydraSrc,
+            hydraFile = "${h1.workerFile}.js",
+            kaguyaSrc = kaguyaSrc,
+            kaguyaFile = "$kaguyaFile.js",
+            challenge = challenge,
+            algorithm = h1.algorithm,
+            signalJson = signalJson,
+            signalKey = signalKey,
+            userAgent = ua,
+        ) ?: return emptyList()
+
+        val clientSignalPayload = tsukiSeal(signalInner, signalKey, 0, challenge)
+        val readHeaders = headersBuilder()
+            .set("X-Client-Signature", CHAPTER_CLIENT_SIG)
+            .set("X-Verification-Key-1", CHAPTER_VERIFY_KEY_1)
+            .set("X-Verification-Key-2", CHAPTER_VERIFY_KEY_2)
+            .set("X-CSRF-Token", csrf)
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+        val readBody = FormBody.Builder()
+            .add("action", "read")
+            .add("chapter_id", chapterIdStr)
+            .add("token", token)
+            .add("reader_state", "")
+            .add("client_signal_payload", clientSignalPayload)
+            .add("wire", "TK1")
+            .add("proof", proof)
+            .add("challenge", challenge)
+            .build()
+
+        val readResp = client.post(
+            "$baseUrl/dist/sakura/models/capitulo/__xtron__capitulos__read.php",
+            readHeaders,
+            Fetch.XHR.from(pageUrl),
+            readBody,
+        ).parseAs<ChapterReadResponseDto>()
+
+        if (readResp.status != "success" && readResp.status != "captcha_ok") {
+            return emptyList()
+        }
+
+        val payload = readResp.payload()
+        val y1 = payload.encryptedEphemeralKey ?: return emptyList()
+        val encImgKey = payload.encryptedImageKey ?: return emptyList()
+        val encUrls = payload.encryptedUrls ?: return emptyList()
+
+        val manifestJson = workerBridge.openChapterManifest(
+            kaguyaSrc = kaguyaSrc,
+            kaguyaFile = "$kaguyaFile.js",
+            y1 = y1,
+            subtoken = subtoken,
+            challenge = challenge,
+            encryptedImageKey = encImgKey,
+            encryptedUrls = encUrls,
+            userAgent = ua,
+        ) ?: return emptyList()
+
+        val manifest = manifestJson.parseAs<PageManifestDto>()
+        val aesKey = manifest.aesKey?.takeIf(String::isNotBlank)?.let { Base64.getDecoder().decode(it) }
+        chapterMediaCache[chapterId] = ChapterMediaContext(
+            referer = pageUrl,
+            polyHeaders = polyHeaders,
+            aesKey = aesKey,
+        )
+
+        val entries = buildPageEntries(manifest, pageUrl)
+        return entries.mapIndexed { index, entry ->
+            val taggedUrl = "${entry.url}#sakura=${chapterId}_${entry.pageNumber}_${if (entry.encrypted) 1 else 0}"
+            Page(index, imageUrl = taggedUrl)
+        }
+    }
+
+    override fun getImageRequest(page: Page): Request {
+        val rawUrl = page.imageUrl!!
+        val marker = rawUrl.substringAfter("#sakura=", "")
+        val cleanUrl = rawUrl.substringBefore("#sakura=")
+        val parts = marker.split("_")
+        if (parts.size != 3) {
+            return super.getImageRequest(page)
+        }
+        val chapterId = parts[0].toLongOrNull() ?: return super.getImageRequest(page)
+        val pageNum = parts[1].toIntOrNull() ?: return super.getImageRequest(page)
+        val encrypted = parts[2] == "1"
+        val ctx = chapterMediaCache[chapterId] ?: return Request.Builder().url(cleanUrl).headers(headers).build()
+
+        val pageHeaders = headersBuilder().apply {
+            if (encrypted) set("Accept", "application/octet-stream")
+            ctx.polyHeaders.forEach { (k, v) -> set(k, v) }
+        }.build()
+
+        return Request.Builder()
+            .url(cleanUrl)
+            .headers(pageHeaders)
+            .fetch(Fetch.XHR.from(ctx.referer))
+            .tag(SakuraPageTag::class.java, SakuraPageTag(chapterId, pageNum, encrypted))
+            .build()
+    }
+
+    private fun pageDecryptInterceptor(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val response = chain.proceed(request)
+        val tag = request.tag(SakuraPageTag::class.java) ?: return response
+        if (!response.isSuccessful || !tag.encrypted) return response
+
+        val aesKey = chapterMediaCache[tag.chapterId]?.aesKey ?: return response
+        val encryptedBytes = response.body.bytes()
+        val plainBytes = decryptSkpgPage(encryptedBytes, aesKey, tag.chapterId, tag.pageNumber)
+            ?: return response.newBuilder().body(encryptedBytes.toResponseBody(response.body.contentType())).build()
+        val mime = detectImageMime(plainBytes) ?: "image/jpeg"
+        return response.newBuilder()
+            .body(plainBytes.toResponseBody(mime.toMediaType()))
+            .build()
+    }
+
+    private suspend fun searchCatalog(
+        page: Int,
+        query: String = "",
+        order: String = "3",
+        status: String = "",
+        demography: String = "",
+    ): MangasPage {
+        val offset = ((page - 1).coerceAtLeast(0)) * CATALOG_PAGE_SIZE
+        val catalogUrl = "$baseUrl/obras/"
+        val csrf = ensureCatalogCsrf()
+        val reqHeaders = headersBuilder()
+            .set("X-CSRF-TOKEN", csrf)
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+        val formBody = FormBody.Builder()
+            .add("search", query)
+            .add("tags", "")
+            .add("excludeTags", "")
+            .add("order", order)
+            .add("demography", demography)
+            .add("classification", "")
+            .add("status", status)
+            .add("author", "")
+            .add("offset", offset.toString())
+            .add("limit", CATALOG_PAGE_SIZE.toString())
+            .build()
+
+        val resp = client.post(
+            "$baseUrl/dist/sakura/models/obras/obras__buscar.php",
+            reqHeaders,
+            Fetch.XHR.from(catalogUrl),
+            formBody,
+            ensureSuccess = false,
+        )
+
+        val envelope = if (resp.code == 403 || resp.code == 419) {
+            resp.close()
+            val refreshedCsrf = ensureCatalogCsrf(forceRefresh = true)
+            val retryHeaders = headersBuilder()
+                .set("X-CSRF-TOKEN", refreshedCsrf)
+                .set("X-Requested-With", "XMLHttpRequest")
+                .build()
+            client.post(
+                "$baseUrl/dist/sakura/models/obras/obras__buscar.php",
+                retryHeaders,
+                Fetch.XHR.from(catalogUrl),
+                formBody,
+            ).parseAs<EncryptedPayloadDto>()
+        } else {
+            if (!resp.isSuccessful) {
+                val code = resp.code
+                resp.close()
+                throw HttpException(code)
+            }
+            resp.parseAs<EncryptedPayloadDto>()
+        }
+
+        val decoded = decodeObrasPayload(envelope.payload!!).parseAs<CatalogResponseDto>()
+        return MangasPage(
+            mangas = decoded.data.map { it.toSManga(baseUrl) },
+            hasNextPage = decoded.hasMore,
+        )
+    }
+
+    private suspend fun ensureCatalogCsrf(forceRefresh: Boolean = false): String {
+        if (!forceRefresh) {
+            catalogCsrf?.let { return it }
+        }
+        return csrfLock.withLock {
+            if (!forceRefresh) {
+                catalogCsrf?.let { return@withLock it }
+            }
+            val doc = client.get("$baseUrl/obras/", Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).asJsoup()
+            val token = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf(String::isNotBlank)
+                ?: throw HttpException(403)
+            catalogCsrf = token
+            token
+        }
+    }
+
+    private suspend fun openMangaContext(slug: String): MangaContext {
+        val cleanSlug = normalizeSlug(slug)
+        val pageUrl = "$baseUrl/obras/$cleanSlug/"
+        val pageResp = client.get(pageUrl, Fetch.DOCUMENT.from("$baseUrl/obras/"), CacheControl.FORCE_NETWORK)
+        val ua = pageResp.sentUserAgent()
+        val doc = pageResp.asJsoup()
+
+        val mangaId = doc.selectFirst("meta[manga-id]")?.attr("manga-id")?.takeIf(String::isNotBlank)
+            ?: doc.selectFirst("meta[name=manga-id]")?.attr("content")?.takeIf(String::isNotBlank)
+            ?: throw HttpException(404)
+        val csrf = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf(String::isNotBlank)
+            ?: throw HttpException(403)
+        val challenge = doc.selectFirst("meta[name=header-challenge]")?.attr("content")?.takeIf(String::isNotBlank)
+            ?: throw HttpException(403)
+        val h1 = parseHydraChallengeJson(challenge)?.parseAs<HydraChallengeDto>()
+            ?: throw HttpException(403)
+
+        val hydraSrc = fetchScript("$baseUrl/dist/sakura/__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl)
+        val proof = workerBridge.solveHydra(hydraSrc, "${h1.workerFile}.js", challenge, h1.algorithm, ua)
+            ?: throw HttpException(403)
+
+        return MangaContext(
+            slug = cleanSlug,
+            pageUrl = pageUrl,
+            mangaId = mangaId,
+            csrf = csrf,
+            challenge = challenge,
+            proof = proof,
+        )
+    }
+
+    private fun mangaRequestHeaders(ctx: MangaContext) = headersBuilder()
+        .set("X-Verification-Key-1", MANGA_VERIFY_KEY_1)
+        .set("X-Verification-Key-2", MANGA_VERIFY_KEY_2)
+        .set("X-Client-Signature", MANGA_CLIENT_SIG)
+        .set("X-CSRF-Token", ctx.csrf)
+        .set("X-Requested-With", "XMLHttpRequest")
+        .build()
+
+    private suspend fun fetchMangaInfo(ctx: MangaContext): MangaInfoDto {
+        val reqHeaders = mangaRequestHeaders(ctx)
+        val body = FormBody.Builder()
+            .add("manga_id", ctx.mangaId)
+            .add("proof", ctx.proof)
+            .add("challenge", ctx.challenge)
+            .build()
+        val envelope = client.post(
+            "$baseUrl/dist/sakura/models/manga/..__obf__manga_info.php",
+            reqHeaders,
+            Fetch.XHR.from(ctx.pageUrl),
+            body,
+        ).parseAs<EncryptedMangaDto>()
+        val enc = envelope.enc ?: throw HttpException(502)
+        return decodeMangaEnc(enc).parseAs()
+    }
+
+    private suspend fun fetchAllChapters(ctx: MangaContext): List<SChapter> {
+        val reqHeaders = mangaRequestHeaders(ctx)
+        val groups = mutableListOf<ChapterGroupDto>()
+        var offset = 0
+        while (true) {
+            val body = FormBody.Builder()
+                .add("manga_id", ctx.mangaId)
+                .add("offset", offset.toString())
+                .add("order", "desc")
+                .add("limit", CHAPTER_PAGE_SIZE.toString())
+                .add("proof", ctx.proof)
+                .add("challenge", ctx.challenge)
+                .build()
+            val envelope = client.post(
+                "$baseUrl/dist/sakura/models/manga/..__obf__manga_capitulos.php",
+                reqHeaders,
+                Fetch.XHR.from(ctx.pageUrl),
+                body,
+            ).parseAs<EncryptedMangaDto>()
+            val enc = envelope.enc ?: break
+            val batch = decodeMangaEnc(enc).parseAs<ChaptersPageDto>()
+            if (batch.data.isEmpty()) break
+            groups += batch.data
+            if (!batch.hasMore) break
+            offset += batch.data.size
+        }
+        return flattenChapters(groups).map(ParsedChapter::toSChapter)
+    }
+
+    private suspend fun fetchScript(url: String, referer: String): String = client.get(url, Fetch.SCRIPT.from(referer)).use { it.body.bytes().decodeToString() }
+
+    private fun Response.sentUserAgent(): String {
+        val uaName = "User-Agent" // repo-rules: allow hardcoded-user-agent - read runtime UA for Hydra
+        return (networkResponse?.request ?: request).header(uaName)
+            ?: headers[uaName]
+            ?: ""
+    }
+
+    private class MangaContext(
+        val slug: String,
+        val pageUrl: String,
+        val mangaId: String,
+        val csrf: String,
+        val challenge: String,
+        val proof: String,
+    )
+
+    private class ChapterMediaContext(
+        val referer: String,
+        val polyHeaders: Map<String, String>,
+        val aesKey: ByteArray?,
+    )
+
+    private class SakuraPageTag(
+        val chapterId: Long,
+        val pageNumber: Int,
+        val encrypted: Boolean,
+    )
+
+    companion object {
+        private const val CATALOG_PAGE_SIZE = 20
+        private const val CHAPTER_PAGE_SIZE = 100
+        private const val MAX_CACHED_CHAPTERS = 32
+
+        private const val MANGA_VERIFY_KEY_1 = "927c3574-4702-4ede-9d4b-70cc2d66b09b"
+        private const val MANGA_VERIFY_KEY_2 = "03eb3f36-f92f-4516-8d94-f74c5316a623"
+        private const val MANGA_CLIENT_SIG = "MangaSig_23a09a0b13760be2"
+
+        private const val CHAPTER_CLIENT_SIG = "ChapterSig_037cc0882bfa7eee"
+        private const val CHAPTER_VERIFY_KEY_1 = "7ac3b23f-60a8-41d2-8138-dd505359d9a3"
+        private const val CHAPTER_VERIFY_KEY_2 = "9f03071a-5b63-476a-87e8-a838c6a1c5a7"
+    }
+}
