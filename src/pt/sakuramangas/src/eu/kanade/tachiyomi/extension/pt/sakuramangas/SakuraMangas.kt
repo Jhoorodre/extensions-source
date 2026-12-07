@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.CacheControl
 import okhttp3.FormBody
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -54,9 +55,18 @@ abstract class SakuraMangas : KeiSource() {
         },
     )
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this
-        .rateLimit(3, 1.seconds, 300.milliseconds)
-        .addInterceptor(::pageDecryptInterceptor)
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = apply {
+        SakuraWebViewHeader.ensure(baseUrl)
+        interceptors().removeAll { it.javaClass.simpleName == "CloudflareInterceptor" }
+        addInterceptor(::pageDecryptInterceptor)
+        addInterceptor(SakuraChallengeInterceptor())
+        rateLimit(3, 1.seconds, 300.milliseconds)
+    }
+
+    override fun Headers.Builder.configureHeaders(): Headers.Builder = apply {
+        SakuraWebViewHeader.ensure(baseUrl)
+        removeAll("X-Requested-With")
+    }
 
     override suspend fun getPopularManga(page: Int): MangasPage = searchCatalog(page = page, order = "3")
 
