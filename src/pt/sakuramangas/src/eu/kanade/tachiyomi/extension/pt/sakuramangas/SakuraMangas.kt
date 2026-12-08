@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.pt.sakuramangas
 
+import android.util.Log
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
@@ -22,6 +23,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -472,14 +474,16 @@ abstract class SakuraMangas : KeiSource() {
             .add("proof", ctx.proof)
             .add("challenge", ctx.challenge)
             .build()
-        val envelope = client.post(
+        val raw = client.post(
             "$baseUrl/dist/sakura/models/manga/..__obf__manga_info.php",
             reqHeaders,
             Fetch.XHR.from(ctx.pageUrl),
             body,
-        ).parseAs<EncryptedMangaDto>()
-        val enc = envelope.enc ?: throw HttpException(502)
-        return decodeMangaEnc(enc).parseAs()
+        ).use { it.body.bytes().decodeToString() }
+
+        val decoded = unwrapMangaJson(raw, "manga_info")
+            ?: throw HttpException(502)
+        return decoded.parseAs()
     }
 
     private suspend fun fetchAllChapters(ctx: MangaContext): List<SChapter> {
@@ -495,20 +499,46 @@ abstract class SakuraMangas : KeiSource() {
                 .add("proof", ctx.proof)
                 .add("challenge", ctx.challenge)
                 .build()
-            val envelope = client.post(
+            val raw = client.post(
                 "$baseUrl/dist/sakura/models/manga/..__obf__manga_capitulos.php",
                 reqHeaders,
                 Fetch.XHR.from(ctx.pageUrl),
                 body,
-            ).parseAs<EncryptedMangaDto>()
-            val enc = envelope.enc ?: break
-            val batch = decodeMangaEnc(enc).parseAs<ChaptersPageDto>()
+            ).use { it.body.bytes().decodeToString() }
+
+            val decoded = unwrapMangaJson(raw, "manga_capitulos") ?: break
+            val batch = decoded.parseAs<ChaptersPageDto>()
             if (batch.data.isEmpty()) break
             groups += batch.data
             if (!batch.hasMore) break
             offset += batch.data.size
         }
         return flattenChapters(groups).map(ParsedChapter::toSChapter)
+    }
+
+    private fun unwrapMangaJson(raw: String, endpoint: String): String? {
+        val enc = runCatching { raw.parseAs<EncryptedMangaDto>().enc }
+            .getOrNull()
+            ?.takeIf(String::isNotBlank)
+        val decoded = if (enc != null) {
+            runCatching { decodeMangaEnc(enc) }.getOrElse { t ->
+                Log.w(LOG_TAG, "$endpoint decodeMangaEnc failed: ${t.javaClass.simpleName}: ${t.message}")
+                return null
+            }
+        } else {
+            raw
+        }
+        val obj = runCatching { decoded.parseAs<JsonObject>() }.getOrNull()
+        val hasError = obj == null ||
+            obj["erro"] != null ||
+            obj["error"] != null ||
+            obj["success"]?.toString() == "false" ||
+            (endpoint == "manga_info" && "titulo" !in obj && "sinopse" !in obj && "id" !in obj)
+        if (hasError) {
+            Log.w(LOG_TAG, "$endpoint unexpected (enc=${enc != null}): ${decoded.take(400)}")
+            return null
+        }
+        return decoded
     }
 
     private suspend fun fetchScript(url: String, referer: String): String = client.get(url, Fetch.SCRIPT.from(referer)).use { it.body.bytes().decodeToString() }
@@ -542,6 +572,7 @@ abstract class SakuraMangas : KeiSource() {
     )
 
     companion object {
+        private const val LOG_TAG = "SakuraMangas"
         private const val CATALOG_PAGE_SIZE = 20
         private const val CHAPTER_PAGE_SIZE = 50
         private const val MAX_CACHED_CHAPTERS = 32
