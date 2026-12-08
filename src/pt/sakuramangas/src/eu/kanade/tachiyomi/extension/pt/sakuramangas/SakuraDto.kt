@@ -99,6 +99,7 @@ class ClientSignalDto(
 @Serializable
 class ChapterReadResponseDto(
     val status: String = "",
+    val message: String? = null,
     val data: ChapterReadDataDto? = null,
     val encryptedEphemeralKey: String? = null,
     val encryptedImageKey: String? = null,

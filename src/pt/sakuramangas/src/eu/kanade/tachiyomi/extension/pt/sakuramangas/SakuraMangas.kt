@@ -68,6 +68,8 @@ abstract class SakuraMangas : KeiSource() {
         interceptors().removeAll { it.javaClass.simpleName == "CloudflareInterceptor" }
         addInterceptor(::pageDecryptInterceptor)
         addInterceptor(SakuraChallengeInterceptor())
+        // Pace chapter read requests separately to avoid per-IP burst limits.
+        rateLimit(1, 3.seconds, 3.seconds) { isChapterReadEndpoint(it.encodedPath) }
         rateLimit(3, 1.seconds, 300.milliseconds)
     }
 
@@ -215,7 +217,7 @@ abstract class SakuraMangas : KeiSource() {
             forceCaptcha = false,
             reason = "normal",
             count = 0,
-            touchPrimary = false,
+            touchPrimary = isTouchPrimaryUserAgent(ua),
         ).toJsonString()
 
         val (proof, signalInner) = workerBridge.prepareChapterRead(
@@ -253,7 +255,7 @@ abstract class SakuraMangas : KeiSource() {
             .build()
 
         val readRaw = client.post(
-            "$baseUrl/dist/sakura/models/capitulo/__xtron__capitulos__read.php",
+            "$baseUrl$CHAPTER_READ_PATH",
             readHeaders,
             Fetch.XHR.from(pageUrl),
             readBody,
@@ -262,18 +264,19 @@ abstract class SakuraMangas : KeiSource() {
         val readJson = runCatching { readRaw.parseAs<EncryptedMangaDto>().enc }
             .getOrNull()
             ?.takeIf(String::isNotBlank)
-            ?.let { enc -> runCatching { decodeMangaEnc(enc) }.getOrNull() }
+            ?.let { enc -> runCatching { decodeMangaEnc(enc) }.onFailure { t -> Log.w(LOG_TAG, "chapter_read decodeMangaEnc failed ($normPath): ${t.javaClass.simpleName}") }.getOrNull() }
             ?: readRaw
 
         val readResp = runCatching { readJson.parseAs<ChapterReadResponseDto>() }
             .onFailure { t ->
-                Log.w(LOG_TAG, "chapter_read parseAs failed ($normPath): ${t.javaClass.simpleName}: ${t.message} body=${readJson.take(2000)}")
+                Log.w(LOG_TAG, "chapter_read parseAs failed ($normPath): ${t.javaClass.simpleName}")
             }
             .getOrNull()
             ?: throw HttpException(502)
 
         if (readResp.status != "success" && readResp.status != "captcha_ok") {
-            Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status} body=${readJson.take(2000)}")
+            val msg = sanitizeServerMessage(readResp.message)
+            Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status}${if (msg.isNotEmpty()) " msg=$msg" else ""}")
             val code = if (readResp.status == "captcha_required" || readResp.status == "rate_limit") 429 else 502
             throw HttpException(code)
         }
@@ -283,7 +286,7 @@ abstract class SakuraMangas : KeiSource() {
         val encImgKey = payload.encryptedImageKey?.takeIf(String::isNotBlank)
         val encUrls = payload.encryptedUrls?.takeIf(String::isNotBlank)
         if (y1 == null || encImgKey == null || encUrls == null) {
-            Log.w(LOG_TAG, "chapter_read missing keys ($normPath): y1=${y1 != null} imgKey=${encImgKey != null} urls=${encUrls != null} body=${readJson.take(2000)}")
+            Log.w(LOG_TAG, "chapter_read missing keys ($normPath): y1=${y1 != null} imgKey=${encImgKey != null} urls=${encUrls != null}")
             throw HttpException(502)
         }
 
@@ -303,7 +306,7 @@ abstract class SakuraMangas : KeiSource() {
 
         val manifest = runCatching { manifestJson.parseAs<PageManifestDto>() }
             .onFailure { t ->
-                Log.w(LOG_TAG, "manifest parseAs failed ($normPath): ${t.javaClass.simpleName}: ${t.message} body=${manifestJson.take(2000)}")
+                Log.w(LOG_TAG, "manifest parseAs failed ($normPath): ${t.javaClass.simpleName}")
             }
             .getOrNull()
             ?: throw HttpException(502)
@@ -317,7 +320,7 @@ abstract class SakuraMangas : KeiSource() {
 
         val entries = buildPageEntries(manifest, pageUrl)
         if (entries.isEmpty()) {
-            Log.w(LOG_TAG, "buildPageEntries returned empty ($normPath): manifest=${manifestJson.take(2000)}")
+            Log.w(LOG_TAG, "buildPageEntries returned empty ($normPath)")
             throw HttpException(502)
         }
         return entries.mapIndexed { index, entry ->
@@ -521,7 +524,7 @@ abstract class SakuraMangas : KeiSource() {
         val decoded = unwrapMangaJson(raw, "manga_info")
             ?: throw HttpException(502)
         return runCatching { decoded.parseAs<MangaInfoDto>() }.getOrElse { t ->
-            Log.w(LOG_TAG, "manga_info parseAs failed: ${t.javaClass.simpleName}: ${t.message} body=${decoded.take(2000)}")
+            Log.w(LOG_TAG, "manga_info parseAs failed: ${t.javaClass.simpleName}")
             throw HttpException(502)
         }
     }
@@ -553,7 +556,7 @@ abstract class SakuraMangas : KeiSource() {
             }
             val batch = runCatching { decoded.parseAs<ChaptersPageDto>() }
                 .onFailure { t ->
-                    Log.w(LOG_TAG, "manga_capitulos parseAs failed (offset=$offset): ${t.javaClass.simpleName}: ${t.message} body=${decoded.take(2000)}")
+                    Log.w(LOG_TAG, "manga_capitulos parseAs failed (offset=$offset): ${t.javaClass.simpleName}")
                 }
                 .getOrNull()
             if (batch == null) {
@@ -574,7 +577,7 @@ abstract class SakuraMangas : KeiSource() {
             ?.takeIf(String::isNotBlank)
         val decoded = if (enc != null) {
             runCatching { decodeMangaEnc(enc) }.getOrElse { t ->
-                Log.w(LOG_TAG, "$endpoint decodeMangaEnc failed: ${t.javaClass.simpleName}: ${t.message} raw=${raw.take(2000)}")
+                Log.w(LOG_TAG, "$endpoint decodeMangaEnc failed: ${t.javaClass.simpleName}")
                 return null
             }
         } else {
@@ -587,7 +590,7 @@ abstract class SakuraMangas : KeiSource() {
             obj["success"]?.jsonPrimitive?.contentOrNull == "false" ||
             (endpoint == "manga_info" && "titulo" !in obj && "sinopse" !in obj && "id" !in obj)
         if (hasError) {
-            Log.w(LOG_TAG, "$endpoint unexpected (enc=${enc != null}): ${decoded.take(2000)}")
+            Log.w(LOG_TAG, "$endpoint unexpected payload (enc=${enc != null}, len=${decoded.length})")
             return null
         }
         return decoded
