@@ -173,7 +173,7 @@ internal class SakuraWorkerBridge(
             }
             window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: true, proof, signalInner }));
           } catch (e) {
-            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) }));
+            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) + (e && e.stack ? " | " + String(e.stack).slice(0, 180) : "") }));
           }
         })();
         </script></body></html>
@@ -210,7 +210,7 @@ internal class SakuraWorkerBridge(
             const manifestJson = new TextDecoder("utf-8").decode(bytes);
             window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: true, manifestJson }));
           } catch (e) {
-            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) }));
+            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) + (e && e.stack ? " | " + String(e.stack).slice(0, 180) : "") }));
           }
         })();
         </script></body></html>
@@ -265,23 +265,63 @@ function bootWorker(src, fileName, userAgent) {
   function FakeMessageChannel() { this.port1 = new FakeMessagePort(); this.port2 = new FakeMessagePort(); }
 
   const realGlobal = typeof window !== "undefined" ? window : globalThis;
+  const realCrypto = realGlobal.crypto;
+  const realSubtle = realCrypto && realCrypto.subtle;
+  const safeSubtle = realSubtle ? {
+    digest: (...a) => realSubtle.digest(...a),
+    importKey: (...a) => realSubtle.importKey(...a),
+    sign: (...a) => realSubtle.sign(...a),
+    verify: (...a) => realSubtle.verify(...a),
+    encrypt: (...a) => realSubtle.encrypt(...a),
+    decrypt: (...a) => realSubtle.decrypt(...a),
+    deriveBits: (...a) => realSubtle.deriveBits(...a),
+    deriveKey: (...a) => realSubtle.deriveKey(...a),
+  } : undefined;
+  const safeCrypto = realCrypto ? {
+    subtle: safeSubtle,
+    getRandomValues: (a) => realCrypto.getRandomValues(a),
+  } : undefined;
+  const safePerf = realGlobal.performance
+    ? { now: () => realGlobal.performance.now() }
+    : { now: () => Date.now() };
+  const fnAtob = (s) => realGlobal.atob(s);
+  const fnBtoa = (s) => realGlobal.btoa(s);
+  const fnSetTimeout = (...a) => realGlobal.setTimeout(...a);
+  const fnClearTimeout = (id) => realGlobal.clearTimeout(id);
+  const fnSetInterval = (...a) => realGlobal.setInterval(...a);
+  const fnClearInterval = (id) => realGlobal.clearInterval(id);
+  const fnQueueMicrotask = (fn) => realGlobal.queueMicrotask(fn);
+  const fnFetch = (...a) => realGlobal.fetch(...a);
+
   const sb = Object.create(FakeDedicatedWorkerGlobalScope.prototype);
+  const fnAddEL = (...a) => sb.addEventListener(...a);
+  const fnRemEL = (...a) => sb.removeEventListener(...a);
+  const fnDispE = (...a) => sb.dispatchEvent(...a);
+  const fnPostMsg = (...a) => sb.postMessage(...a);
+  const fnClose = (...a) => sb.close(...a);
+  const fnImport = (...a) => sb.importScripts(...a);
+  const initLocation = new URL("https://sakuramangas.org/");
+  const initNavigator = { userAgent };
+
   Object.assign(sb, {
     Object, Function, Array, Map, Set, WeakMap, WeakSet, Proxy, Reflect, Promise,
     Error, TypeError, RangeError, Number, String, Boolean, RegExp, Math, JSON, Date,
     Uint8Array, Uint16Array, Uint32Array, Int32Array, ArrayBuffer, DataView,
     URL, TextEncoder, TextDecoder, parseInt, parseFloat, isNaN, isFinite,
     encodeURIComponent, decodeURIComponent, console,
-    crypto: realGlobal.crypto,
+    crypto: safeCrypto,
     CryptoKey: realGlobal.CryptoKey,
-    performance: realGlobal.performance,
-    atob: (s) => realGlobal.atob(s),
-    btoa: (s) => realGlobal.btoa(s),
-    setTimeout: (fn, ms) => realGlobal.setTimeout(fn, ms),
-    clearTimeout: (id) => realGlobal.clearTimeout(id),
-    queueMicrotask: (fn) => realGlobal.queueMicrotask(fn),
-    navigator: { userAgent },
-    location: new URL("https://sakuramangas.org/"),
+    performance: safePerf,
+    atob: fnAtob,
+    btoa: fnBtoa,
+    setTimeout: fnSetTimeout,
+    clearTimeout: fnClearTimeout,
+    setInterval: fnSetInterval,
+    clearInterval: fnClearInterval,
+    queueMicrotask: fnQueueMicrotask,
+    fetch: fnFetch,
+    navigator: initNavigator,
+    location: initLocation,
     name: "",
     Worker: FakeWorker,
     MessageChannel: FakeMessageChannel,
@@ -304,12 +344,18 @@ function bootWorker(src, fileName, userAgent) {
   try {
     const runner = new Function(
       "globalThis", "self", "window", "document", "location", "name", "navigator",
+      "crypto", "performance", "atob", "btoa",
+      "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "fetch",
+      "addEventListener", "removeEventListener", "dispatchEvent", "postMessage", "close", "importScripts",
       "EventTarget", "DedicatedWorkerGlobalScope", "MessagePort", "MessageEvent", "MessageChannel", "Worker",
       patched
     );
     runner.call(
       sb,
-      sb, sb, undefined, undefined, new URL("https://sakuramangas.org/"), "", { userAgent },
+      sb, sb, undefined, undefined, initLocation, "", initNavigator,
+      safeCrypto, safePerf, fnAtob, fnBtoa,
+      fnSetTimeout, fnClearTimeout, fnSetInterval, fnClearInterval, fnQueueMicrotask, fnFetch,
+      fnAddEL, fnRemEL, fnDispE, fnPostMsg, fnClose, fnImport,
       FakeEventTarget, FakeDedicatedWorkerGlobalScope, FakeMessagePort, FakeMessageEvent, FakeMessageChannel, FakeWorker
     );
   } finally {
