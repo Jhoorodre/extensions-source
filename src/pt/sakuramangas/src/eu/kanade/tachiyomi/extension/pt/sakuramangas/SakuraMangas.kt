@@ -483,7 +483,10 @@ abstract class SakuraMangas : KeiSource() {
 
         val decoded = unwrapMangaJson(raw, "manga_info")
             ?: throw HttpException(502)
-        return decoded.parseAs()
+        return runCatching { decoded.parseAs<MangaInfoDto>() }.getOrElse { t ->
+            Log.w(LOG_TAG, "manga_info parseAs failed: ${t.javaClass.simpleName}: ${t.message} body=${decoded.take(2000)}")
+            throw HttpException(502)
+        }
     }
 
     private suspend fun fetchAllChapters(ctx: MangaContext): List<SChapter> {
@@ -506,8 +509,16 @@ abstract class SakuraMangas : KeiSource() {
                 body,
             ).use { it.body.bytes().decodeToString() }
 
-            val decoded = unwrapMangaJson(raw, "manga_capitulos") ?: break
-            val batch = decoded.parseAs<ChaptersPageDto>()
+            val decoded = unwrapMangaJson(raw, "manga_capitulos")
+            if (decoded == null) {
+                if (offset == 0) throw HttpException(502)
+                break
+            }
+            val batch = runCatching { decoded.parseAs<ChaptersPageDto>() }.getOrElse { t ->
+                Log.w(LOG_TAG, "manga_capitulos parseAs failed (offset=$offset): ${t.javaClass.simpleName}: ${t.message} body=${decoded.take(2000)}")
+                if (offset == 0) throw HttpException(502)
+                break
+            }
             if (batch.data.isEmpty()) break
             groups += batch.data
             if (!batch.hasMore) break
@@ -522,7 +533,7 @@ abstract class SakuraMangas : KeiSource() {
             ?.takeIf(String::isNotBlank)
         val decoded = if (enc != null) {
             runCatching { decodeMangaEnc(enc) }.getOrElse { t ->
-                Log.w(LOG_TAG, "$endpoint decodeMangaEnc failed: ${t.javaClass.simpleName}: ${t.message}")
+                Log.w(LOG_TAG, "$endpoint decodeMangaEnc failed: ${t.javaClass.simpleName}: ${t.message} raw=${raw.take(2000)}")
                 return null
             }
         } else {
@@ -535,7 +546,7 @@ abstract class SakuraMangas : KeiSource() {
             obj["success"]?.toString() == "false" ||
             (endpoint == "manga_info" && "titulo" !in obj && "sinopse" !in obj && "id" !in obj)
         if (hasError) {
-            Log.w(LOG_TAG, "$endpoint unexpected (enc=${enc != null}): ${decoded.take(400)}")
+            Log.w(LOG_TAG, "$endpoint unexpected (enc=${enc != null}): ${decoded.take(2000)}")
             return null
         }
         return decoded
