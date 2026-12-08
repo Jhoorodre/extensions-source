@@ -24,6 +24,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -226,7 +228,10 @@ abstract class SakuraMangas : KeiSource() {
             signalJson = signalJson,
             signalKey = signalKey,
             userAgent = ua,
-        ) ?: return emptyList()
+        ) ?: run {
+            Log.w(LOG_TAG, "prepareChapterRead returned null for $normPath")
+            throw HttpException(502)
+        }
 
         val clientSignalPayload = tsukiSeal(signalInner, signalKey, 0, challenge)
         val readHeaders = headersBuilder()
@@ -247,21 +252,40 @@ abstract class SakuraMangas : KeiSource() {
             .add("challenge", challenge)
             .build()
 
-        val readResp = client.post(
+        val readRaw = client.post(
             "$baseUrl/dist/sakura/models/capitulo/__xtron__capitulos__read.php",
             readHeaders,
             Fetch.XHR.from(pageUrl),
             readBody,
-        ).parseAs<ChapterReadResponseDto>()
+        ).use { it.body.bytes().decodeToString() }
+
+        val readJson = runCatching { readRaw.parseAs<EncryptedMangaDto>().enc }
+            .getOrNull()
+            ?.takeIf(String::isNotBlank)
+            ?.let { enc -> runCatching { decodeMangaEnc(enc) }.getOrNull() }
+            ?: readRaw
+
+        val readResp = runCatching { readJson.parseAs<ChapterReadResponseDto>() }
+            .onFailure { t ->
+                Log.w(LOG_TAG, "chapter_read parseAs failed ($normPath): ${t.javaClass.simpleName}: ${t.message} body=${readJson.take(2000)}")
+            }
+            .getOrNull()
+            ?: throw HttpException(502)
 
         if (readResp.status != "success" && readResp.status != "captcha_ok") {
-            return emptyList()
+            Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status} body=${readJson.take(2000)}")
+            val code = if (readResp.status == "captcha_required" || readResp.status == "rate_limit") 429 else 502
+            throw HttpException(code)
         }
 
         val payload = readResp.payload()
-        val y1 = payload.encryptedEphemeralKey ?: return emptyList()
-        val encImgKey = payload.encryptedImageKey ?: return emptyList()
-        val encUrls = payload.encryptedUrls ?: return emptyList()
+        val y1 = payload.encryptedEphemeralKey?.takeIf(String::isNotBlank)
+        val encImgKey = payload.encryptedImageKey?.takeIf(String::isNotBlank)
+        val encUrls = payload.encryptedUrls?.takeIf(String::isNotBlank)
+        if (y1 == null || encImgKey == null || encUrls == null) {
+            Log.w(LOG_TAG, "chapter_read missing keys ($normPath): y1=${y1 != null} imgKey=${encImgKey != null} urls=${encUrls != null} body=${readJson.take(2000)}")
+            throw HttpException(502)
+        }
 
         val manifestJson = workerBridge.openChapterManifest(
             kaguyaSrc = kaguyaSrc,
@@ -272,9 +296,18 @@ abstract class SakuraMangas : KeiSource() {
             encryptedImageKey = encImgKey,
             encryptedUrls = encUrls,
             userAgent = ua,
-        ) ?: return emptyList()
+        ) ?: run {
+            Log.w(LOG_TAG, "openChapterManifest returned null for $normPath")
+            throw HttpException(502)
+        }
 
-        val manifest = manifestJson.parseAs<PageManifestDto>()
+        val manifest = runCatching { manifestJson.parseAs<PageManifestDto>() }
+            .onFailure { t ->
+                Log.w(LOG_TAG, "manifest parseAs failed ($normPath): ${t.javaClass.simpleName}: ${t.message} body=${manifestJson.take(2000)}")
+            }
+            .getOrNull()
+            ?: throw HttpException(502)
+
         val aesKey = manifest.aesKey?.takeIf(String::isNotBlank)?.let { Base64.getDecoder().decode(it) }
         chapterMediaCache[chapterId] = ChapterMediaContext(
             referer = pageUrl,
@@ -283,6 +316,10 @@ abstract class SakuraMangas : KeiSource() {
         )
 
         val entries = buildPageEntries(manifest, pageUrl)
+        if (entries.isEmpty()) {
+            Log.w(LOG_TAG, "buildPageEntries returned empty ($normPath): manifest=${manifestJson.take(2000)}")
+            throw HttpException(502)
+        }
         return entries.mapIndexed { index, entry ->
             val taggedUrl = "${entry.url}#sakura=${chapterId}_${entry.pageNumber}_${if (entry.encrypted) 1 else 0}"
             Page(index, imageUrl = taggedUrl)
@@ -514,8 +551,12 @@ abstract class SakuraMangas : KeiSource() {
                 if (offset == 0) throw HttpException(502)
                 break
             }
-            val batch = runCatching { decoded.parseAs<ChaptersPageDto>() }.getOrElse { t ->
-                Log.w(LOG_TAG, "manga_capitulos parseAs failed (offset=$offset): ${t.javaClass.simpleName}: ${t.message} body=${decoded.take(2000)}")
+            val batch = runCatching { decoded.parseAs<ChaptersPageDto>() }
+                .onFailure { t ->
+                    Log.w(LOG_TAG, "manga_capitulos parseAs failed (offset=$offset): ${t.javaClass.simpleName}: ${t.message} body=${decoded.take(2000)}")
+                }
+                .getOrNull()
+            if (batch == null) {
                 if (offset == 0) throw HttpException(502)
                 break
             }
@@ -543,7 +584,7 @@ abstract class SakuraMangas : KeiSource() {
         val hasError = obj == null ||
             obj["erro"] != null ||
             obj["error"] != null ||
-            obj["success"]?.toString() == "false" ||
+            obj["success"]?.jsonPrimitive?.contentOrNull == "false" ||
             (endpoint == "manga_info" && "titulo" !in obj && "sinopse" !in obj && "id" !in obj)
         if (hasError) {
             Log.w(LOG_TAG, "$endpoint unexpected (enc=${enc != null}): ${decoded.take(2000)}")
