@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalUnsignedTypes::class)
+
 package eu.kanade.tachiyomi.extension.pt.sakuramangas
 
 import keiyoushi.utils.aesGcm
@@ -264,11 +266,23 @@ private fun writeLittleEndianUInt(dst: ByteArray, offset: Int, value: UInt) {
     dst[offset + 3] = ((value shr 24) and 0xFFu).toByte()
 }
 
-internal fun decryptSkpgPage(blob: ByteArray, key: ByteArray, chapterId: Long, page: Int): ByteArray? {
-    if (blob.size < 34 || key.size != 32) return null
-    if (blob[0] != 'S'.code.toByte() || blob[1] != 'K'.code.toByte() || blob[2] != 'P'.code.toByte() || blob[3] != 'G'.code.toByte()) {
-        return null
-    }
+internal fun isSkpgEnvelope(blob: ByteArray): Boolean = blob.size >= 34 &&
+    blob[0] == 'S'.code.toByte() &&
+    blob[1] == 'K'.code.toByte() &&
+    blob[2] == 'P'.code.toByte() &&
+    blob[3] == 'G'.code.toByte() &&
+    blob[4].toInt() == 1 &&
+    blob[5].toInt() in 1..2
+
+internal fun decryptSkpgPage(
+    blob: ByteArray,
+    key: ByteArray,
+    chapterId: Long,
+    page: Int,
+    isGif: Boolean? = null,
+): ByteArray? {
+    if (key.size != 32 || !isSkpgEnvelope(blob)) return null
+    if (isGif != null && (blob[5].toInt() == 2) != isGif) return null
     val aad = ByteBuffer.allocate(18)
         .put(blob, 0, 6)
         .putLong(chapterId)

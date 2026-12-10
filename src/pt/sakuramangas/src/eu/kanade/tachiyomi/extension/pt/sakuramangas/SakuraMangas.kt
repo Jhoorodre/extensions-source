@@ -21,6 +21,7 @@ import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
@@ -38,15 +39,22 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.util.Base64
 import java.util.Collections
+import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 @Source
 abstract class SakuraMangas : KeiSource() {
 
     private val csrfLock = Mutex()
     private val homeCsrfLock = Mutex()
+    private val readPaceLock = Mutex()
+
+    private var lastChapterReadMark: TimeMark? = null
+    private var captchaCooldownRemaining = 0
 
     @Volatile
     private var catalogCsrf: String? = null
@@ -217,7 +225,7 @@ abstract class SakuraMangas : KeiSource() {
             forceCaptcha = false,
             reason = "normal",
             count = 0,
-            touchPrimary = isTouchPrimaryUserAgent(ua),
+            touchPrimary = DEFAULT_TOUCH_PRIMARY,
         ).toJsonString()
 
         val (proof, signalInner) = workerBridge.prepareChapterRead(
@@ -254,6 +262,7 @@ abstract class SakuraMangas : KeiSource() {
             .add("challenge", challenge)
             .build()
 
+        paceChapterRead()
         val readRaw = client.post(
             "$baseUrl$CHAPTER_READ_PATH",
             readHeaders,
@@ -277,6 +286,9 @@ abstract class SakuraMangas : KeiSource() {
         if (readResp.status != "success" && readResp.status != "captcha_ok") {
             val msg = sanitizeServerMessage(readResp.message)
             Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status}${if (msg.isNotEmpty()) " msg=$msg" else ""}")
+            if (readResp.status == "captcha_required") {
+                readPaceLock.withLock { captchaCooldownRemaining = CAPTCHA_COOLDOWN_CHAPTERS }
+            }
             val code = if (readResp.status == "captcha_required" || readResp.status == "rate_limit") 429 else 502
             throw HttpException(code)
         }
@@ -343,7 +355,7 @@ abstract class SakuraMangas : KeiSource() {
         val ctx = chapterMediaCache[chapterId] ?: return Request.Builder().url(cleanUrl).headers(headers).build()
 
         val pageHeaders = headersBuilder().apply {
-            if (encrypted) set("Accept", "application/octet-stream")
+            set("Accept", pageAcceptHeader(encrypted))
             ctx.polyHeaders.forEach { (k, v) -> set(k, v) }
         }.build()
 
@@ -362,9 +374,13 @@ abstract class SakuraMangas : KeiSource() {
         if (!response.isSuccessful || !tag.encrypted) return response
 
         val aesKey = chapterMediaCache[tag.chapterId]?.aesKey ?: return response
-        val encryptedBytes = response.body.bytes()
-        val plainBytes = decryptSkpgPage(encryptedBytes, aesKey, tag.chapterId, tag.pageNumber)
-            ?: return response.newBuilder().body(encryptedBytes.toResponseBody(response.body.contentType())).build()
+        val rawBytes = response.body.bytes()
+        if (!isSkpgEnvelope(rawBytes)) {
+            val openMime = detectImageMime(rawBytes)?.toMediaType() ?: response.body.contentType()
+            return response.newBuilder().body(rawBytes.toResponseBody(openMime)).build()
+        }
+        val plainBytes = decryptSkpgPage(rawBytes, aesKey, tag.chapterId, tag.pageNumber)
+            ?: return response.newBuilder().body(rawBytes.toResponseBody(response.body.contentType())).build()
         val mime = detectImageMime(plainBytes) ?: "image/jpeg"
         return response.newBuilder()
             .body(plainBytes.toResponseBody(mime.toMediaType()))
@@ -507,19 +523,52 @@ abstract class SakuraMangas : KeiSource() {
         .set("X-Requested-With", "XMLHttpRequest")
         .build()
 
+    private suspend fun paceChapterRead() {
+        readPaceLock.withLock {
+            val elapsed = lastChapterReadMark?.elapsedNow()?.inWholeMilliseconds
+            val cooldown = captchaCooldownRemaining
+            val waitMs = computeChapterReadWaitMillis(elapsed, cooldown, Random.nextDouble())
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+            if (cooldown > 0) {
+                captchaCooldownRemaining = cooldown - 1
+            }
+            lastChapterReadMark = TimeSource.Monotonic.markNow()
+        }
+    }
+
     private suspend fun fetchMangaInfo(ctx: MangaContext): MangaInfoDto {
-        val reqHeaders = mangaRequestHeaders(ctx)
-        val body = FormBody.Builder()
-            .add("manga_id", ctx.mangaId)
-            .add("proof", ctx.proof)
-            .add("challenge", ctx.challenge)
-            .build()
-        val raw = client.post(
-            "$baseUrl/dist/sakura/models/manga/..__obf__manga_info.php",
-            reqHeaders,
-            Fetch.XHR.from(ctx.pageUrl),
-            body,
-        ).use { it.body.bytes().decodeToString() }
+        var currentCtx = ctx
+        var refreshed = false
+        var raw = ""
+        while (true) {
+            val body = FormBody.Builder()
+                .add("manga_id", currentCtx.mangaId)
+                .add("proof", currentCtx.proof)
+                .add("challenge", currentCtx.challenge)
+                .build()
+            val resp = client.post(
+                "$baseUrl/dist/sakura/models/manga/..__obf__manga_info.php",
+                mangaRequestHeaders(currentCtx),
+                Fetch.XHR.from(currentCtx.pageUrl),
+                body,
+                ensureSuccess = false,
+            )
+            if ((resp.code == 403 || resp.code == 419) && !refreshed) {
+                resp.close()
+                currentCtx = openMangaContext(currentCtx.slug)
+                refreshed = true
+                continue
+            }
+            if (!resp.isSuccessful) {
+                val code = resp.code
+                resp.close()
+                throw HttpException(code)
+            }
+            raw = resp.use { it.body.bytes().decodeToString() }
+            break
+        }
 
         val decoded = unwrapMangaJson(raw, "manga_info")
             ?: throw HttpException(502)
@@ -530,24 +579,38 @@ abstract class SakuraMangas : KeiSource() {
     }
 
     private suspend fun fetchAllChapters(ctx: MangaContext): List<SChapter> {
-        val reqHeaders = mangaRequestHeaders(ctx)
+        var currentCtx = ctx
+        var refreshed = false
         val groups = mutableListOf<ChapterGroupDto>()
         var offset = 0
         while (true) {
             val body = FormBody.Builder()
-                .add("manga_id", ctx.mangaId)
+                .add("manga_id", currentCtx.mangaId)
                 .add("offset", offset.toString())
                 .add("order", "desc")
                 .add("limit", CHAPTER_PAGE_SIZE.toString())
-                .add("proof", ctx.proof)
-                .add("challenge", ctx.challenge)
+                .add("proof", currentCtx.proof)
+                .add("challenge", currentCtx.challenge)
                 .build()
-            val raw = client.post(
+            val resp = client.post(
                 "$baseUrl/dist/sakura/models/manga/..__obf__manga_capitulos.php",
-                reqHeaders,
-                Fetch.XHR.from(ctx.pageUrl),
+                mangaRequestHeaders(currentCtx),
+                Fetch.XHR.from(currentCtx.pageUrl),
                 body,
-            ).use { it.body.bytes().decodeToString() }
+                ensureSuccess = false,
+            )
+            if ((resp.code == 403 || resp.code == 419) && !refreshed) {
+                resp.close()
+                currentCtx = openMangaContext(currentCtx.slug)
+                refreshed = true
+                continue
+            }
+            if (!resp.isSuccessful) {
+                val code = resp.code
+                resp.close()
+                throw HttpException(code)
+            }
+            val raw = resp.use { it.body.bytes().decodeToString() }
 
             val decoded = unwrapMangaJson(raw, "manga_capitulos")
             if (decoded == null) {

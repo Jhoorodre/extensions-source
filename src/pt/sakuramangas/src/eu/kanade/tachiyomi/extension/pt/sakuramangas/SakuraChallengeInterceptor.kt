@@ -90,30 +90,46 @@ internal class SakuraChallengeInterceptor : Interceptor {
         private val TIMEOUT = 30.seconds
         private val POLL_INTERVAL = 250.milliseconds
 
+        private val SUBRESOURCE_PREFIXES = listOf(
+            "/dist/",
+            "/imagens/",
+        )
+
         private val SUBRESOURCE_SUFFIXES = listOf(
             ".php",
             ".js",
+            ".css",
             ".bin",
+            ".json",
             ".jpg",
             ".jpeg",
             ".png",
             ".webp",
             ".avif",
             ".gif",
+            ".svg",
+            ".ico",
+            ".woff",
+            ".woff2",
         )
+
+        private fun isSubresourcePath(rawPath: String): Boolean {
+            val path = rawPath.lowercase().substringBefore('?').substringBefore('#')
+            return SUBRESOURCE_PREFIXES.any { path.startsWith(it) } ||
+                SUBRESOURCE_SUFFIXES.any { path.endsWith(it) }
+        }
 
         internal fun challengeNavigationUrl(request: Request, origin: String): String {
             val url = request.url
-            val path = url.encodedPath.lowercase()
-            val isSubresource = request.method != "GET" || SUBRESOURCE_SUFFIXES.any { path.endsWith(it) }
+            val isSubresource = request.method != "GET" || isSubresourcePath(url.encodedPath)
             if (!isSubresource) return url.toString()
 
             val referer = request.header("Referer")?.trim()
-            if (!referer.isNullOrEmpty() &&
-                referer.startsWith(origin) &&
-                SUBRESOURCE_SUFFIXES.none { referer.lowercase().substringBefore('?').endsWith(it) }
-            ) {
-                return referer
+            if (!referer.isNullOrEmpty() && referer.startsWith(origin)) {
+                val refPath = referer.removePrefix(origin)
+                if (!isSubresourcePath(refPath)) {
+                    return referer
+                }
             }
             return "$origin/obras/"
         }
@@ -123,13 +139,18 @@ internal class SakuraChallengeInterceptor : Interceptor {
 internal fun Response.isCloudflareChallenge(): Boolean {
     if (code != 403 && code != 503) return false
     if (header("cf-mitigated")?.equals("challenge", ignoreCase = true) == true) return true
+    // PHP endpoints return HTTP 403 JSON when CSRF/Hydra expires; never open a WebView for those.
+    val contentType = header("Content-Type") ?: body.contentType()?.toString()
+    if (contentType?.contains("application/json", ignoreCase = true) == true) return false
     val snippet = try {
         peekBody(8192).string()
     } catch (_: IOException) {
         ""
     }
     return snippet.contains("_cf_chl_opt") ||
+        snippet.contains("__cf_chl_") ||
         snippet.contains("cf-turnstile") ||
         snippet.contains("/cdn-cgi/challenge-platform") ||
-        snippet.contains("Just a moment")
+        snippet.contains("Just a moment") ||
+        snippet.contains("Um momento")
 }

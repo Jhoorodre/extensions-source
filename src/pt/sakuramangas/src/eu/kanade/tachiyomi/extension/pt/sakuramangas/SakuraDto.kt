@@ -52,7 +52,7 @@ class ChaptersPageDto(
 
 @Serializable
 class ChapterGroupDto(
-    @SerialName("numero") val number: JsonPrimitive,
+    @SerialName("numero") val number: JsonPrimitive? = null,
     @SerialName("data_timestamp") val timestamp: Long = 0L,
     @SerialName("versoes") val versions: List<ChapterVersionDto> = emptyList(),
 )
@@ -158,7 +158,7 @@ internal class PageEntry(
     val encrypted: Boolean,
 )
 
-internal fun normalizeSlug(raw: String): String = raw.trim().trim('/').removePrefix("obras/").trim('/')
+internal fun normalizeSlug(raw: String): String = raw.trim().removePrefix("../").trim('/').removePrefix("obras/").trim('/')
 
 internal fun normalizeChapterPath(rawUrl: String): String {
     val clean = rawUrl.trim().trimEnd('/')
@@ -184,11 +184,17 @@ internal fun PolyAuthDto.toHeaderMap(): Map<String, String> = buildMap {
 
 internal fun flattenChapters(groups: List<ChapterGroupDto>): List<ParsedChapter> = buildList {
     for (group in groups) {
-        val numText = group.number.contentOrNull?.trim().orEmpty()
-        val numFloat = numText.toFloatOrNull() ?: -1f
+        val numText = group.number?.contentOrNull?.trim().orEmpty()
+            .takeUnless { it.equals("null", ignoreCase = true) }
+            .orEmpty()
+        val numFloat = numText.replace(',', '.').toFloatOrNull() ?: -1f
         val versions = group.versions
         for (version in versions) {
-            val baseLabel = if (numText.isNotEmpty()) "Cap. $numText" else "Capítulo"
+            val baseLabel = when {
+                numFloat >= 0f -> "Cap. $numText"
+                numText.isNotEmpty() -> numText
+                else -> "Capítulo"
+            }
             val titlePart = version.chapterTitle?.trim().orEmpty()
             val fullName = if (titlePart.isNotEmpty()) "$baseLabel - $titlePart" else baseLabel
             val scans = version.scans.mapNotNull { it.scanName.trim().takeIf(String::isNotEmpty) }
@@ -287,10 +293,15 @@ class HomeMostReadItemDto(
 
 internal fun resolveThumbUrl(baseUrl: String, thumb: String?, slug: String): String {
     val clean = thumb?.trim().orEmpty()
+    val root = baseUrl.trimEnd('/')
     return when {
         clean.startsWith("http://") || clean.startsWith("https://") -> clean
-        clean.isNotEmpty() -> "$baseUrl/${clean.trimStart('/')}"
-        else -> coverUrl(baseUrl, slug)
+        clean.startsWith("//") -> "https:$clean"
+        clean.isEmpty() -> coverUrl(root, slug)
+        clean.startsWith("../obras/") -> "$root/${clean.removePrefix("../")}"
+        clean.startsWith("../") -> "$root/obras/${clean.removePrefix("../")}"
+        clean.startsWith("/") -> "$root$clean"
+        else -> "$root/$clean"
     }
 }
 
