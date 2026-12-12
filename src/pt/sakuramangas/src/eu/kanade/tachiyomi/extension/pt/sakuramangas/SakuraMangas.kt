@@ -41,6 +41,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.util.Base64
 import java.util.Collections
+import java.util.Locale
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
@@ -56,8 +57,8 @@ abstract class SakuraMangas : KeiSource() {
     private val readPaceLock = Mutex()
     private val captchaLock = Mutex()
 
-    private var lastChapterReadMark: TimeMark? = null
-    private var captchaCooldownRemaining = 0
+    private val monotonicOrigin = TimeSource.Monotonic.markNow()
+    private val readGuard = SakuraReadGuard()
 
     @Volatile
     private var catalogCsrf: String? = null
@@ -191,6 +192,7 @@ abstract class SakuraMangas : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val normPath = normalizeChapterPath(chapter.url)
+        ensureReadPreflight(normPath)
         val pageUrl = "$baseUrl$normPath/"
         val pageStartMark = TimeSource.Monotonic.markNow()
         val pageResp = client.get(pageUrl, Fetch.DOCUMENT, CacheControl.FORCE_NETWORK)
@@ -266,7 +268,7 @@ abstract class SakuraMangas : KeiSource() {
             .add("challenge", challenge)
             .build()
 
-        paceChapterRead()
+        paceChapterRead(normPath)
         val readRaw = client.post(
             "$baseUrl$CHAPTER_READ_PATH",
             readHeaders,
@@ -277,7 +279,8 @@ abstract class SakuraMangas : KeiSource() {
         var readResp = parseChapterReadResponse(readRaw, normPath, "chapter_read")
 
         if (readResp.status == "captcha_required") {
-            readPaceLock.withLock { captchaCooldownRemaining = CAPTCHA_COOLDOWN_CHAPTERS }
+            val (spacingMs, chapters) = readPaceLock.withLock { readGuard.recordCaptcha(nowMonoMs()) }
+            Log.i(LOG_TAG, "captcha_required ($normPath): cooldown=${spacingMs}ms for $chapters chapters")
             readResp = resolveChapterCaptcha(
                 initialResp = readResp,
                 normPath = normPath,
@@ -299,6 +302,9 @@ abstract class SakuraMangas : KeiSource() {
         }
 
         if (readResp.status != "success" && readResp.status != "captcha_ok") {
+            if (readResp.status == "rate_limit") {
+                readPaceLock.withLock { readGuard.recordRateLimit(nowMonoMs()) }
+            }
             val msg = sanitizeServerMessage(readResp.message)
             Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status}${if (msg.isNotEmpty()) " msg=$msg" else ""}")
             val code = if (readResp.status == "captcha_required" || readResp.status == "rate_limit") 429 else 502
@@ -679,9 +685,17 @@ abstract class SakuraMangas : KeiSource() {
 
             val verifyResp = parseChapterReadResponse(verifyRaw, normPath, "captcha_verify")
             if (verifyResp.status == "captcha_ok" || verifyResp.status == "success") {
+                val (hourlyReads, hourlyCaptchas) = readPaceLock.withLock {
+                    val now = nowMonoMs()
+                    readGuard.recentReadsInHour(now) to readGuard.recentCaptchasInHour(now)
+                }
+                val minFmt = String.format(Locale.US, "%.3f", solution.match.minScore)
+                val marginFmt = String.format(Locale.US, "%.3f", solution.match.margin)
+                Log.i(LOG_TAG, "captcha_ok ($normPath, attempt=$attempt): min=$minFmt margin=$marginFmt hour=$hourlyReads/$HOURLY_READ_BUDGET captchas=$hourlyCaptchas")
                 return@withLock verifyResp
             }
             if (verifyResp.status == "rate_limit") {
+                readPaceLock.withLock { readGuard.recordRateLimit(nowMonoMs()) }
                 val msg = sanitizeServerMessage(verifyResp.message)
                 Log.w(LOG_TAG, "captcha_verify rate_limit ($normPath): $msg")
                 throw HttpException(429)
@@ -698,18 +712,29 @@ abstract class SakuraMangas : KeiSource() {
         throw HttpException(429)
     }
 
-    private suspend fun paceChapterRead() {
+    private fun nowMonoMs(): Long = monotonicOrigin.elapsedNow().inWholeMilliseconds
+
+    private suspend fun ensureReadPreflight(normPath: String) {
+        val state = readPaceLock.withLock { readGuard.preflight(nowMonoMs()) }
+        if (state != ReadPreflightResult.ALLOWED) {
+            Log.w(LOG_TAG, "chapter_read paused ($normPath): guard=$state")
+            throw HttpException(429)
+        }
+    }
+
+    private suspend fun paceChapterRead(normPath: String) {
         readPaceLock.withLock {
-            val elapsed = lastChapterReadMark?.elapsedNow()?.inWholeMilliseconds
-            val cooldown = captchaCooldownRemaining
-            val waitMs = computeChapterReadWaitMillis(elapsed, cooldown, Random.nextDouble())
+            val before = nowMonoMs()
+            val state = readGuard.preflight(before)
+            if (state != ReadPreflightResult.ALLOWED) {
+                Log.w(LOG_TAG, "chapter_read paused ($normPath): guard=$state")
+                throw HttpException(429)
+            }
+            val waitMs = readGuard.nextWaitMillis(before, Random.nextDouble())
             if (waitMs > 0L) {
                 delay(waitMs)
             }
-            if (cooldown > 0) {
-                captchaCooldownRemaining = cooldown - 1
-            }
-            lastChapterReadMark = TimeSource.Monotonic.markNow()
+            readGuard.recordReadAttempt(nowMonoMs())
         }
     }
 
