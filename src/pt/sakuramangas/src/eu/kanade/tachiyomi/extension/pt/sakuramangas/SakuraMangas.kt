@@ -19,11 +19,13 @@ import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -52,6 +54,7 @@ abstract class SakuraMangas : KeiSource() {
     private val csrfLock = Mutex()
     private val homeCsrfLock = Mutex()
     private val readPaceLock = Mutex()
+    private val captchaLock = Mutex()
 
     private var lastChapterReadMark: TimeMark? = null
     private var captchaCooldownRemaining = 0
@@ -189,6 +192,7 @@ abstract class SakuraMangas : KeiSource() {
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val normPath = normalizeChapterPath(chapter.url)
         val pageUrl = "$baseUrl$normPath/"
+        val pageStartMark = TimeSource.Monotonic.markNow()
         val pageResp = client.get(pageUrl, Fetch.DOCUMENT, CacheControl.FORCE_NETWORK)
         val ua = pageResp.sentUserAgent()
         val doc = pageResp.asJsoup()
@@ -270,25 +274,33 @@ abstract class SakuraMangas : KeiSource() {
             readBody,
         ).use { it.body.bytes().decodeToString() }
 
-        val readJson = runCatching { readRaw.parseAs<EncryptedMangaDto>().enc }
-            .getOrNull()
-            ?.takeIf(String::isNotBlank)
-            ?.let { enc -> runCatching { decodeMangaEnc(enc) }.onFailure { t -> Log.w(LOG_TAG, "chapter_read decodeMangaEnc failed ($normPath): ${t.javaClass.simpleName}") }.getOrNull() }
-            ?: readRaw
+        var readResp = parseChapterReadResponse(readRaw, normPath, "chapter_read")
 
-        val readResp = runCatching { readJson.parseAs<ChapterReadResponseDto>() }
-            .onFailure { t ->
-                Log.w(LOG_TAG, "chapter_read parseAs failed ($normPath): ${t.javaClass.simpleName}")
-            }
-            .getOrNull()
-            ?: throw HttpException(502)
+        if (readResp.status == "captcha_required") {
+            readPaceLock.withLock { captchaCooldownRemaining = CAPTCHA_COOLDOWN_CHAPTERS }
+            readResp = resolveChapterCaptcha(
+                initialResp = readResp,
+                normPath = normPath,
+                pageUrl = pageUrl,
+                pageStartMark = pageStartMark,
+                serverNow = serverNow,
+                chapterId = chapterId,
+                chapterIdStr = chapterIdStr,
+                token = token,
+                subtoken = subtoken,
+                challenge = challenge,
+                proof = proof,
+                signalKey = signalKey,
+                kaguyaSrc = kaguyaSrc,
+                kaguyaFile = kaguyaFile,
+                readHeaders = readHeaders,
+                ua = ua,
+            )
+        }
 
         if (readResp.status != "success" && readResp.status != "captcha_ok") {
             val msg = sanitizeServerMessage(readResp.message)
             Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status}${if (msg.isNotEmpty()) " msg=$msg" else ""}")
-            if (readResp.status == "captcha_required") {
-                readPaceLock.withLock { captchaCooldownRemaining = CAPTCHA_COOLDOWN_CHAPTERS }
-            }
             val code = if (readResp.status == "captcha_required" || readResp.status == "rate_limit") 429 else 502
             throw HttpException(code)
         }
@@ -523,6 +535,169 @@ abstract class SakuraMangas : KeiSource() {
         .set("X-Requested-With", "XMLHttpRequest")
         .build()
 
+    private fun parseChapterReadResponse(raw: String, normPath: String, label: String): ChapterReadResponseDto {
+        val decoded = runCatching { raw.parseAs<EncryptedMangaDto>().enc }
+            .getOrNull()
+            ?.takeIf(String::isNotBlank)
+            ?.let { enc ->
+                runCatching { decodeMangaEnc(enc) }
+                    .onFailure { t -> Log.w(LOG_TAG, "$label decodeMangaEnc failed ($normPath): ${t.javaClass.simpleName}") }
+                    .getOrNull()
+            }
+            ?: raw
+
+        return runCatching { decoded.parseAs<ChapterReadResponseDto>() }
+            .onFailure { t ->
+                Log.w(LOG_TAG, "$label parseAs failed ($normPath): ${t.javaClass.simpleName}")
+            }
+            .getOrNull()
+            ?: throw HttpException(502)
+    }
+
+    private suspend fun resolveChapterCaptcha(
+        initialResp: ChapterReadResponseDto,
+        normPath: String,
+        pageUrl: String,
+        pageStartMark: TimeMark,
+        serverNow: Long,
+        chapterId: Long,
+        chapterIdStr: String,
+        token: String,
+        subtoken: String,
+        challenge: String,
+        proof: String,
+        signalKey: String,
+        kaguyaSrc: String,
+        kaguyaFile: String,
+        readHeaders: Headers,
+        ua: String,
+    ): ChapterReadResponseDto = captchaLock.withLock {
+        var currentResp = initialResp
+        for (attempt in 1..MAX_CAPTCHA_ATTEMPTS) {
+            val receivedMark = TimeSource.Monotonic.markNow()
+            val capData = currentResp.payload()
+            val capY1 = capData.encryptedEphemeralKey?.takeIf(String::isNotBlank)
+            val capKeyEnc = capData.encryptedPayloadKey?.takeIf(String::isNotBlank)
+            val capPayloadEnc = capData.encryptedPayload?.takeIf(String::isNotBlank)
+            if (capY1 == null || capKeyEnc == null || capPayloadEnc == null) {
+                Log.w(LOG_TAG, "captcha missing encrypted fields ($normPath, attempt=$attempt)")
+                throw HttpException(429)
+            }
+
+            val capJson = workerBridge.openCaptchaChallenge(
+                kaguyaSrc = kaguyaSrc,
+                kaguyaFile = "$kaguyaFile.js",
+                y1 = capY1,
+                subtoken = subtoken,
+                challenge = challenge,
+                encryptedPayloadKey = capKeyEnc,
+                encryptedPayload = capPayloadEnc,
+                userAgent = ua,
+            ) ?: run {
+                Log.w(LOG_TAG, "openCaptchaChallenge returned null ($normPath, attempt=$attempt)")
+                throw HttpException(429)
+            }
+
+            val capPayload = runCatching { capJson.parseAs<CaptchaChallengePayloadDto>() }.getOrNull()
+                ?: run {
+                    Log.w(LOG_TAG, "captcha payload parseAs failed ($normPath, attempt=$attempt)")
+                    throw HttpException(429)
+                }
+            val capKeyLatin1 = decodeCaptchaKeyLatin1(capPayload.k)
+            if (capKeyLatin1 == null || capPayload.t.isBlank()) {
+                Log.w(LOG_TAG, "captcha key or token invalid ($normPath, attempt=$attempt)")
+                throw HttpException(429)
+            }
+
+            val solution = withContext(Dispatchers.Default) {
+                val bgBytes = runCatching { Base64.getDecoder().decode(capPayload.i) }.getOrNull() ?: return@withContext null
+                val spBytes = runCatching { Base64.getDecoder().decode(capPayload.s) }.getOrNull() ?: return@withContext null
+                val bg = decodeAndroidRgbaImage(bgBytes) ?: return@withContext null
+                val sp = decodeAndroidRgbaImage(spBytes) ?: return@withContext null
+                solveCaptchaChallenge(bg, sp, capPayload)
+            } ?: run {
+                Log.w(LOG_TAG, "captcha visual solve failed ($normPath, attempt=$attempt)")
+                throw HttpException(429)
+            }
+
+            val remainMs = solution.waitMs - receivedMark.elapsedNow().inWholeMilliseconds
+            if (remainMs > 0L) {
+                delay(remainMs)
+            }
+
+            val submittedAt = Clock.System.now().toEpochMilliseconds()
+            val elapsedMs = maxOf(solution.waitMs, receivedMark.elapsedNow().inWholeMilliseconds)
+            val renderedAt = submittedAt - elapsedMs
+            val verifyJson = CaptchaVerifyPayloadDto(
+                links = solution.links,
+                renderedAt = renderedAt,
+                submittedAt = submittedAt,
+            ).toJsonString()
+            val verifySignalJson = ClientSignalDto(
+                cid = chapterId,
+                ts = serverNow + pageStartMark.elapsedNow().inWholeSeconds.coerceAtLeast(3L),
+                forceCaptcha = false,
+                reason = "captcha_verify",
+                count = 0,
+                touchPrimary = DEFAULT_TOUCH_PRIMARY,
+            ).toJsonString()
+
+            val (captchaInner, verifySignalInner) = workerBridge.sealCaptchaVerify(
+                kaguyaSrc = kaguyaSrc,
+                kaguyaFile = "$kaguyaFile.js",
+                captchaJson = verifyJson,
+                captchaKeyB64 = capPayload.k,
+                signalJson = verifySignalJson,
+                signalKey = signalKey,
+                userAgent = ua,
+            ) ?: run {
+                Log.w(LOG_TAG, "sealCaptchaVerify returned null ($normPath, attempt=$attempt)")
+                throw HttpException(429)
+            }
+
+            val captchaPayloadSealed = tsukiSeal(captchaInner, capKeyLatin1, 0, challenge)
+            val verifySignalSealed = tsukiSeal(verifySignalInner, signalKey, 0, challenge)
+            val verifyBody = FormBody.Builder()
+                .add("action", "captcha_verify")
+                .add("chapter_id", chapterIdStr)
+                .add("token", token)
+                .add("reader_state", "")
+                .add("captcha_token", capPayload.t)
+                .add("captcha_payload", captchaPayloadSealed)
+                .add("client_signal_payload", verifySignalSealed)
+                .add("wire", "TK1")
+                .add("proof", proof)
+                .add("challenge", challenge)
+                .build()
+
+            val verifyRaw = client.post(
+                "$baseUrl$CHAPTER_READ_PATH",
+                readHeaders,
+                Fetch.XHR.from(pageUrl),
+                verifyBody,
+            ).use { it.body.bytes().decodeToString() }
+
+            val verifyResp = parseChapterReadResponse(verifyRaw, normPath, "captcha_verify")
+            if (verifyResp.status == "captcha_ok" || verifyResp.status == "success") {
+                return@withLock verifyResp
+            }
+            if (verifyResp.status == "rate_limit") {
+                val msg = sanitizeServerMessage(verifyResp.message)
+                Log.w(LOG_TAG, "captcha_verify rate_limit ($normPath): $msg")
+                throw HttpException(429)
+            }
+            if (verifyResp.status == "captcha_invalid" && attempt < MAX_CAPTCHA_ATTEMPTS) {
+                Log.w(LOG_TAG, "captcha_verify invalid ($normPath, attempt=$attempt), retrying")
+                currentResp = verifyResp
+                continue
+            }
+            val msg = sanitizeServerMessage(verifyResp.message)
+            Log.w(LOG_TAG, "captcha_verify rejected ($normPath, attempt=$attempt): status=${verifyResp.status}${if (msg.isNotEmpty()) " msg=$msg" else ""}")
+            throw HttpException(if (verifyResp.status == "captcha_invalid" || verifyResp.status == "captcha_required") 429 else 502)
+        }
+        throw HttpException(429)
+    }
+
     private suspend fun paceChapterRead() {
         readPaceLock.withLock {
             val elapsed = lastChapterReadMark?.elapsedNow()?.inWholeMilliseconds
@@ -694,6 +869,7 @@ abstract class SakuraMangas : KeiSource() {
         private const val CATALOG_PAGE_SIZE = 20
         private const val CHAPTER_PAGE_SIZE = 50
         private const val MAX_CACHED_CHAPTERS = 32
+        private const val MAX_CAPTCHA_ATTEMPTS = 3
 
         private const val MANGA_VERIFY_KEY_1 = "927c3574-4702-4ede-9d4b-70cc2d66b09b"
         private const val MANGA_VERIFY_KEY_2 = "03eb3f36-f92f-4516-8d94-f74c5316a623"

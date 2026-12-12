@@ -104,11 +104,15 @@ class ChapterReadResponseDto(
     val encryptedEphemeralKey: String? = null,
     val encryptedImageKey: String? = null,
     val encryptedUrls: String? = null,
+    val encryptedPayloadKey: String? = null,
+    val encryptedPayload: String? = null,
 ) {
     fun payload(): ChapterReadDataDto = data ?: ChapterReadDataDto(
         encryptedEphemeralKey = encryptedEphemeralKey,
         encryptedImageKey = encryptedImageKey,
         encryptedUrls = encryptedUrls,
+        encryptedPayloadKey = encryptedPayloadKey,
+        encryptedPayload = encryptedPayload,
     )
 }
 
@@ -117,6 +121,34 @@ class ChapterReadDataDto(
     val encryptedEphemeralKey: String? = null,
     val encryptedImageKey: String? = null,
     val encryptedUrls: String? = null,
+    val encryptedPayloadKey: String? = null,
+    val encryptedPayload: String? = null,
+)
+
+@Serializable
+class CaptchaChallengePayloadDto(
+    val i: String = "",
+    val s: String = "",
+    val h: List<List<Int>> = emptyList(),
+    val p: List<List<Int>> = emptyList(),
+    val l: Int = 0,
+    val t: String = "",
+    val k: String = "",
+    val w: Int = 2000,
+)
+
+@Serializable
+class CaptchaVerifyPayloadDto(
+    val links: List<List<List<Int>>>,
+    val renderedAt: Long,
+    val submittedAt: Long,
+)
+
+@Serializable
+class CaptchaSealBridgeResultDto(
+    val ok: Boolean = false,
+    val captchaInner: String? = null,
+    val signalInner: String? = null,
 )
 
 @Serializable

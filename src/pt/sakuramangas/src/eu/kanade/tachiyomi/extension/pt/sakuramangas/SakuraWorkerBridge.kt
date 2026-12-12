@@ -105,6 +105,53 @@ internal class SakuraWorkerBridge(
         return res.manifestJson
     }
 
+    suspend fun openCaptchaChallenge(
+        kaguyaSrc: String,
+        kaguyaFile: String,
+        y1: String,
+        subtoken: String,
+        challenge: String,
+        encryptedPayloadKey: String,
+        encryptedPayload: String,
+        userAgent: String,
+    ): String? = openChapterManifest(
+        kaguyaSrc = kaguyaSrc,
+        kaguyaFile = kaguyaFile,
+        y1 = y1,
+        subtoken = subtoken,
+        challenge = challenge,
+        encryptedImageKey = encryptedPayloadKey,
+        encryptedUrls = encryptedPayload,
+        userAgent = userAgent,
+    )
+
+    suspend fun sealCaptchaVerify(
+        kaguyaSrc: String,
+        kaguyaFile: String,
+        captchaJson: String,
+        captchaKeyB64: String,
+        signalJson: String,
+        signalKey: String,
+        userAgent: String,
+    ): Pair<String, String>? {
+        val html = buildCaptchaSealHtml(
+            kaguyaSrc = kaguyaSrc,
+            kaguyaFile = kaguyaFile,
+            captchaJson = captchaJson,
+            captchaKeyB64 = captchaKeyB64,
+            signalJson = signalJson,
+            signalKey = signalKey,
+            userAgent = userAgent,
+        )
+        val raw = runBridgeHtml(html, userAgent, proxyWorkers = false) ?: return null
+        val res = runCatching { raw.parseAs<CaptchaSealBridgeResultDto>() }.getOrNull()
+        if (res == null || !res.ok || res.captchaInner.isNullOrEmpty() || res.signalInner.isNullOrEmpty()) {
+            Log.w(BRIDGE_TAG, "sealCaptchaVerify failed: raw=${raw.take(240)}")
+            return null
+        }
+        return res.captchaInner to res.signalInner
+    }
+
     private suspend fun runBridgeHtml(html: String, userAgent: String, proxyWorkers: Boolean): String? {
         val bridgeUrl = "$baseUrl$BRIDGE_PATH"
         val baseHost = baseUrl.toHttpUrl().host
@@ -209,6 +256,32 @@ internal class SakuraWorkerBridge(
             for (let i = 0; i < manifestLatin1.length; i++) bytes[i] = manifestLatin1.charCodeAt(i) & 0xff;
             const manifestJson = new TextDecoder("utf-8").decode(bytes);
             window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: true, manifestJson }));
+          } catch (e) {
+            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) + (e && e.stack ? " | " + String(e.stack).slice(0, 180) : "") }));
+          }
+        })();
+        </script></body></html>
+    """.trimIndent()
+
+    private fun buildCaptchaSealHtml(
+        kaguyaSrc: String,
+        kaguyaFile: String,
+        captchaJson: String,
+        captchaKeyB64: String,
+        signalJson: String,
+        signalKey: String,
+        userAgent: String,
+    ): String = """
+        <!DOCTYPE html><html><head><link rel="icon" href="data:,"></head><body><script>
+        $WORKER_BOOT_JS
+        (async () => {
+          try {
+            const ua = ${userAgent.toSafeJsJson()};
+            const kaguya = bootWorker(${kaguyaSrc.toSafeJsJson()}, ${kaguyaFile.toSafeJsJson()}, ua);
+            const capKey = atob(${captchaKeyB64.toSafeJsJson()});
+            const captchaInner = await kaguya.encryptInner(${captchaJson.toSafeJsJson()}, capKey, 0);
+            const signalInner = await kaguya.encryptInner(${signalJson.toSafeJsJson()}, ${signalKey.toSafeJsJson()}, 0);
+            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: true, captchaInner, signalInner }));
           } catch (e) {
             window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) + (e && e.stack ? " | " + String(e.stack).slice(0, 180) : "") }));
           }
