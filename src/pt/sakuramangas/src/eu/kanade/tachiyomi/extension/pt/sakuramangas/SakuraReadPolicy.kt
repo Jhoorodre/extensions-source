@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.extension.pt.sakuramangas
 
 internal const val CHAPTER_READ_PATH = "/dist/sakura/models/capitulo/__xtron__capitulos__read.php"
+internal const val WORKER_BASE_WORKERS = "/dist/sakura/workers/"
+internal const val WORKER_BASE_LEGACY = "/dist/sakura/"
 internal const val DEFAULT_TOUCH_PRIMARY = true
 internal const val ACCEPT_BINARY_PAGE = "application/octet-stream"
 internal const val ACCEPT_OPEN_IMAGE = "image/webp,image/svg+xml,image/*,*/*;q=0.7"
@@ -32,6 +34,19 @@ internal enum class ReadPreflightResult {
 }
 
 internal fun isChapterReadEndpoint(encodedPath: String): Boolean = encodedPath.endsWith(CHAPTER_READ_PATH)
+
+internal fun workerBaseCandidates(preferred: String): List<String> = if (preferred == WORKER_BASE_LEGACY) {
+    listOf(WORKER_BASE_LEGACY, WORKER_BASE_WORKERS)
+} else {
+    listOf(WORKER_BASE_WORKERS, WORKER_BASE_LEGACY)
+}
+
+internal fun isValidWorkerScript(code: Int, contentType: String?, body: String): Boolean {
+    if (code != 200 || body.isBlank()) return false
+    if (contentType != null && contentType.contains("html", ignoreCase = true)) return false
+    val trimmed = body.trimStart()
+    return !trimmed.startsWith("<")
+}
 
 internal fun isTouchPrimaryUserAgent(userAgent: String): Boolean = MOBILE_UA_REGEX.containsMatchIn(userAgent)
 

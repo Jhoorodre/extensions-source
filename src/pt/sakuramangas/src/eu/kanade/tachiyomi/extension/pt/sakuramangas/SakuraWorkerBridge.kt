@@ -18,6 +18,7 @@ internal class SakuraWorkerBridge(
     private val baseUrl: String,
     private val client: OkHttpClient,
 ) {
+    private val noRedirectClient by lazy { client.newBuilder().followRedirects(false).build() }
     suspend fun solveHydra(
         hydraSrc: String,
         hydraFile: String,
@@ -171,7 +172,12 @@ internal class SakuraWorkerBridge(
                             mapOf("Cache-Control" to "no-store"),
                             html.byteInputStream(),
                         )
-                        proxyWorkers && req.url.host == baseHost && path.startsWith("/dist/sakura/") -> proxyRequest(req, client)
+                        proxyWorkers && req.url.host == baseHost && path.startsWith("/dist/sakura/") -> proxyRequest(req, noRedirectClient) {
+                            header("Accept", "*/*")
+                            header("Sec-Fetch-Dest", "worker")
+                            header("Sec-Fetch-Mode", "same-origin")
+                            header("Sec-Fetch-Site", "same-origin")
+                        }
                         else -> WebResourceResponse(
                             "text/plain",
                             "UTF-8",
@@ -305,7 +311,7 @@ function bootWorker(src, fileName, userAgent) {
   const frameProbe =
     ";globalThis.__frames=[];for(let __i=0;__i<" + wVar + ".length;__i++){const __f=" + clVar + "(__i);let __ca=[];for(let __k=0;__k<32;__k++){const __v=__f[__k];if(__v&&typeof __v==='object'&&Array.isArray(__v)){__ca=Array.from(__v);break;}}globalThis.__frames.push({i:__i,p1:__f[0x20]||0,p2:__f[0x21]||0,Ca:__ca});}" +
     uProbe +
-    "(function(){const __u=globalThis.__u0||[];const __prefix=__u.find(s=>typeof s==='string'&&s.startsWith('/dist/sakura/')&&s.endsWith('/'))||'/dist/sakura/__hydra/capitulo/';const __search=__u.find(s=>typeof s==='string'&&s.startsWith('?transport='))||'?transport=3';const __wname=__u.find(s=>s==='sakura-kaguya'||s==='sakura-hydra')||(__prefix.includes('kaguya')?'sakura-kaguya':'sakura-hydra');name=globalThis.name=__wname;location=globalThis.location=new URL('https://sakuramangas.org'+__prefix+" + JSON.stringify(fileName) + "+__search);})();" +
+    "(function(){const __u=globalThis.__u0||[];const __prefix=__u.find(s=>typeof s==='string'&&s.startsWith('/dist/sakura/')&&s.endsWith('/'))||'/dist/sakura/workers/__hydra/capitulo/';const __search=__u.find(s=>typeof s==='string'&&s.startsWith('?transport='))||'?transport=3';const __wname=__u.find(s=>s==='sakura-kaguya'||s==='sakura-hydra')||(__prefix.includes('kaguya')?'sakura-kaguya':'sakura-hydra');name=globalThis.name=__wname;location=globalThis.location=new URL('https://sakuramangas.org'+__prefix+" + JSON.stringify(fileName) + "+__search);})();" +
     wVar + "=null;";
 
   const orig = last[0];
@@ -551,8 +557,23 @@ function tsukiOpen(encoded, key, mode, rawChallenge) {
 
 private const val YGGDRASIL_DECIPHER_JS = """
 async function decipherYggdrasil(y1, subtoken, baseUrl) {
+  const paths = [
+    "/dist/sakura/workers/__yggdrasil/yggdrasil-nw.js?transport=5",
+    "/dist/sakura/__yggdrasil/yggdrasil-nw.js?transport=5",
+  ];
+  let lastErr = null;
+  for (const p of paths) {
+    try {
+      return await decipherYggdrasilAt(y1, subtoken, baseUrl + p);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("ygg_all_paths_failed");
+}
+
+async function decipherYggdrasilAt(y1, subtoken, workerUrl) {
   const VERSION = 5;
-  const workerUrl = baseUrl + "/dist/sakura/__yggdrasil/yggdrasil-nw.js?transport=5";
   const sessionKey = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign", "verify"]);
   const coord = new Worker(workerUrl, { name: "sakura-yggdrasil" });
   const channel = new MessageChannel();

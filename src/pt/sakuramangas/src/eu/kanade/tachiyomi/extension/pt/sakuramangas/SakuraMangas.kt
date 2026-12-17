@@ -66,6 +66,10 @@ abstract class SakuraMangas : KeiSource() {
     @Volatile
     private var homeCsrf: String? = null
 
+    @Volatile
+    private var preferredWorkerBase: String = WORKER_BASE_WORKERS
+
+    private val noRedirectClient by lazy { client.newBuilder().followRedirects(false).build() }
     private val workerBridge by lazy { SakuraWorkerBridge(baseUrl, client) }
 
     // Bounded LRU holding per-chapter decryption keys and poly-auth headers for active readers.
@@ -219,8 +223,8 @@ abstract class SakuraMangas : KeiSource() {
         val kaguyaFile = h1.kaguyaWorker?.takeIf(String::isNotBlank) ?: return emptyList()
 
         val (hydraSrc, kaguyaSrc) = coroutineScope {
-            val h = async { fetchScript("$baseUrl/dist/sakura/__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl) }
-            val k = async { fetchScript("$baseUrl/dist/sakura/__kaguya/$kaguyaFile.js?transport=3", pageUrl) }
+            val h = async { fetchWorkerScript("__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl) }
+            val k = async { fetchWorkerScript("__kaguya/$kaguyaFile.js?transport=3", pageUrl) }
             h.await() to k.await()
         }
 
@@ -519,7 +523,7 @@ abstract class SakuraMangas : KeiSource() {
         val h1 = parseHydraChallengeJson(challenge)?.parseAs<HydraChallengeDto>()
             ?: throw HttpException(502)
 
-        val hydraSrc = fetchScript("$baseUrl/dist/sakura/__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl)
+        val hydraSrc = fetchWorkerScript("__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl)
         val proof = workerBridge.solveHydra(hydraSrc, "${h1.workerFile}.js", challenge, h1.algorithm, ua)
             ?: throw HttpException(502)
 
@@ -859,7 +863,35 @@ abstract class SakuraMangas : KeiSource() {
         return decoded
     }
 
-    private suspend fun fetchScript(url: String, referer: String): String = client.get(url, Fetch.SCRIPT.from(referer)).use { it.body.bytes().decodeToString() }
+    private suspend fun fetchWorkerScript(relativePath: String, referer: String): String {
+        val workerHeaders = headersBuilder()
+            .set("Accept", "*/*")
+            .set("Sec-Fetch-Dest", "worker")
+            .set("Sec-Fetch-Mode", "same-origin")
+            .set("Sec-Fetch-Site", "same-origin")
+            .build()
+        var lastCode = 0
+        var lastCt = ""
+        for (base in workerBaseCandidates(preferredWorkerBase)) {
+            val url = "$baseUrl$base$relativePath"
+            noRedirectClient.get(
+                url,
+                workerHeaders,
+                Fetch.SCRIPT.from(referer),
+                ensureSuccess = false,
+            ).use { resp ->
+                lastCode = resp.code
+                lastCt = resp.header("Content-Type").orEmpty()
+                val body = resp.body.bytes().decodeToString()
+                if (isValidWorkerScript(resp.code, lastCt, body)) {
+                    preferredWorkerBase = base
+                    return body
+                }
+            }
+        }
+        Log.w(LOG_TAG, "fetchWorkerScript failed ($relativePath): lastCode=$lastCode ct=$lastCt")
+        throw HttpException(502)
+    }
 
     private fun Response.sentUserAgent(): String {
         val uaName = "User-Agent" // repo-rules: allow hardcoded-user-agent - read runtime UA for Hydra
