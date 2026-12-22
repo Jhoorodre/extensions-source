@@ -93,6 +93,7 @@ internal class SakuraChallengeInterceptor : Interceptor {
         private val SUBRESOURCE_PREFIXES = listOf(
             "/dist/",
             "/imagens/",
+            "/imagens%2f",
         )
 
         private val SUBRESOURCE_SUFFIXES = listOf(

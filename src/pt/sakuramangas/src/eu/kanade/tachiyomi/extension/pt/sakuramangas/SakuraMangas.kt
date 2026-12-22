@@ -82,6 +82,7 @@ abstract class SakuraMangas : KeiSource() {
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = apply {
         SakuraWebViewHeader.ensure(baseUrl)
         interceptors().removeAll { it.javaClass.simpleName == "CloudflareInterceptor" }
+        addInterceptor(ImageRouteInterceptor())
         addInterceptor(::pageDecryptInterceptor)
         addInterceptor(SakuraChallengeInterceptor())
         // Pace chapter read requests separately to avoid per-IP burst limits.
@@ -316,7 +317,7 @@ abstract class SakuraMangas : KeiSource() {
 
         if (readResp.status != "success" && readResp.status != "captcha_ok") {
             if (readResp.status == "rate_limit") {
-                readPaceLock.withLock { readGuard.recordRateLimit(nowMonoMs()) }
+                recordRateLimit(readResp.message)
             }
             val msg = sanitizeServerMessage(readResp.message)
             Log.w(LOG_TAG, "chapter_read rejected ($normPath): status=${readResp.status}${if (msg.isNotEmpty()) " msg=$msg" else ""}")
@@ -716,7 +717,7 @@ abstract class SakuraMangas : KeiSource() {
                 return@withLock verifyResp
             }
             if (verifyResp.status == "rate_limit") {
-                readPaceLock.withLock { readGuard.recordRateLimit(nowMonoMs()) }
+                recordRateLimit(verifyResp.message)
                 val msg = sanitizeServerMessage(verifyResp.message)
                 Log.w(LOG_TAG, "captcha_verify rate_limit ($normPath): $msg")
                 throw HttpException(429)
@@ -731,6 +732,11 @@ abstract class SakuraMangas : KeiSource() {
             throw HttpException(if (verifyResp.status == "captcha_invalid" || verifyResp.status == "captcha_required") 429 else 502)
         }
         throw HttpException(429)
+    }
+
+    private suspend fun recordRateLimit(message: String?) {
+        val waitMs = rateLimitWaitMillis(message, Clock.System.now().toEpochMilliseconds())
+        readPaceLock.withLock { readGuard.recordRateLimit(nowMonoMs(), waitMs) }
     }
 
     private fun nowMonoMs(): Long = monotonicOrigin.elapsedNow().inWholeMilliseconds
@@ -876,7 +882,10 @@ abstract class SakuraMangas : KeiSource() {
             obj["success"]?.jsonPrimitive?.contentOrNull == "false" ||
             (endpoint == "manga_info" && "titulo" !in obj && "sinopse" !in obj && "id" !in obj)
         if (hasError) {
-            Log.w(LOG_TAG, "$endpoint unexpected payload (enc=${enc != null}, len=${decoded.length})")
+            val status = obj?.get("status")?.jsonPrimitive?.contentOrNull
+            val msg = sanitizeServerMessage(obj?.get("message")?.jsonPrimitive?.contentOrNull)
+            Log.w(LOG_TAG, "$endpoint unexpected payload (enc=${enc != null}, len=${decoded.length}) status=$status msg=$msg")
+            if (status == "rate_limit") throw HttpException(429)
             return null
         }
         return decoded

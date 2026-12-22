@@ -182,6 +182,8 @@ internal class SakuraWorkerBridge(
                 interceptRequest { req ->
                     val path = req.url.path.orEmpty()
                     when {
+                        // loadData may surface here as a data: URL, which must load untouched.
+                        req.url.scheme?.startsWith("http") != true -> null
                         req.url.host == baseHost && path == BRIDGE_PATH -> WebResourceResponse(
                             "text/html",
                             "UTF-8",
@@ -218,7 +220,8 @@ internal class SakuraWorkerBridge(
                 webMessageBridge(BRIDGE_NAME, setOf(baseUrl)) { message ->
                     resolve(message)
                 }
-                loadUrl(bridgeUrl)
+                // Suwayomi does not intercept the first navigation of loadUrl, so the page is handed over here.
+                loadData(bridgeUrl, html)
             }
         }.onFailure { t ->
             Log.w(BRIDGE_TAG, "runBridgeHtml failed: ${t.javaClass.simpleName}: ${t.message}")

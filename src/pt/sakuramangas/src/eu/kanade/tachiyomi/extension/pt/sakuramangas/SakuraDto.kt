@@ -6,7 +6,11 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+
+private const val LEGACY_IMAGE_PATH = "/imagens/"
+private const val PREFERRED_IMAGE_PATH = "/imagens%2F"
 
 @Serializable
 class EncryptedPayloadDto(
@@ -253,6 +257,11 @@ internal fun flattenChapters(groups: List<ChapterGroupDto>): List<ParsedChapter>
     }
 }
 
+internal fun preferredImageRouteUrl(url: HttpUrl): String {
+    if (!url.encodedPath.startsWith(LEGACY_IMAGE_PATH)) return url.toString()
+    return url.toString().replaceFirst(LEGACY_IMAGE_PATH, PREFERRED_IMAGE_PATH)
+}
+
 internal fun buildPageEntries(manifest: PageManifestDto, chapterPageUrl: String): List<PageEntry> {
     if (manifest.pages <= 0 || manifest.base.isBlank()) return emptyList()
     val gifSet = manifest.gifPages.toSet()
@@ -269,10 +278,10 @@ internal fun buildPageEntries(manifest: PageManifestDto, chapterPageUrl: String)
             else -> defaultExt
         }
         val fileName = page.toString().padStart(pad, '0') + ext
-        val resolved = baseHttpUrl.resolve("${manifest.base}$fileName")?.toString() ?: return@mapNotNull null
+        val resolved = baseHttpUrl.resolve("${manifest.base}$fileName") ?: return@mapNotNull null
         PageEntry(
             pageNumber = page,
-            url = resolved,
+            url = preferredImageRouteUrl(resolved),
             encrypted = !isGif && manifest.mode == 1,
         )
     }

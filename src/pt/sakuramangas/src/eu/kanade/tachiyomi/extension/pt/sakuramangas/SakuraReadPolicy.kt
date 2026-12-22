@@ -8,11 +8,13 @@ internal const val ACCEPT_BINARY_PAGE = "application/octet-stream"
 internal const val ACCEPT_OPEN_IMAGE = "image/webp,image/svg+xml,image/*,*/*;q=0.7"
 
 internal const val HOURLY_READ_BUDGET = 85
-internal const val HALF_HOUR_READ_BUDGET = 78
+
+// The site locks the IP on the 31st chapter opened within 15 minutes.
+internal const val QUARTER_HOUR_READ_BUDGET = 24
 internal const val RATE_LIMIT_BREAKER_MS = 90_000L
 
 private const val ONE_HOUR_WINDOW_MS = 3_600_000L
-private const val HALF_HOUR_WINDOW_MS = 1_800_000L
+private const val QUARTER_HOUR_WINDOW_MS = 900_000L
 private const val NORMAL_READ_SPACING_MS = 3_000L
 private const val SOFT_BUDGET_THRESHOLD = 60
 private const val SOFT_BUDGET_SPACING_MS = 6_000L
@@ -20,6 +22,12 @@ private const val HIGH_BUDGET_THRESHOLD = 75
 private const val HIGH_BUDGET_SPACING_MS = 10_000L
 private const val JITTER_MIN_MS = 200L
 private const val JITTER_SPAN_MS = 1_000L
+
+private val RELEASE_TIME_REGEX = Regex("""(\d{1,2}):(\d{2})\s*GMT-3""")
+private const val ONE_DAY_MS = 86_400_000L
+private const val GMT3_OFFSET_MS = 10_800_000L
+private const val MAX_LOCK_MS = 21_600_000L
+private const val RELEASE_MARGIN_MS = 60_000L
 
 private val MOBILE_UA_REGEX = Regex("mobile|iphone|ipod|ipad|android", RegexOption.IGNORE_CASE)
 private val HTML_BR_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
@@ -30,7 +38,7 @@ internal enum class ReadPreflightResult {
     ALLOWED,
     CIRCUIT_OPEN,
     HOURLY_BUDGET_REACHED,
-    HALF_HOUR_BUDGET_REACHED,
+    QUARTER_HOUR_BUDGET_REACHED,
 }
 
 internal fun isChapterReadEndpoint(encodedPath: String): Boolean = encodedPath.endsWith(CHAPTER_READ_PATH)
@@ -84,8 +92,8 @@ internal class SakuraReadGuard {
         prune(nowMs)
         if (nowMs < rateLimitUntilMs) return ReadPreflightResult.CIRCUIT_OPEN
         if (readTimestampsMs.size >= HOURLY_READ_BUDGET) return ReadPreflightResult.HOURLY_BUDGET_REACHED
-        if (countWithin(readTimestampsMs, nowMs, HALF_HOUR_WINDOW_MS) >= HALF_HOUR_READ_BUDGET) {
-            return ReadPreflightResult.HALF_HOUR_BUDGET_REACHED
+        if (countWithin(readTimestampsMs, nowMs, QUARTER_HOUR_WINDOW_MS) >= QUARTER_HOUR_READ_BUDGET) {
+            return ReadPreflightResult.QUARTER_HOUR_BUDGET_REACHED
         }
         return ReadPreflightResult.ALLOWED
     }
@@ -124,9 +132,9 @@ internal class SakuraReadGuard {
         return cooldownBaseSpacingMs to cooldownRemaining
     }
 
-    fun recordRateLimit(nowMs: Long) {
+    fun recordRateLimit(nowMs: Long, waitMs: Long = RATE_LIMIT_BREAKER_MS) {
         prune(nowMs)
-        rateLimitUntilMs = nowMs + RATE_LIMIT_BREAKER_MS
+        rateLimitUntilMs = nowMs + waitMs
     }
 
     fun recentReadsInHour(nowMs: Long): Int {
@@ -157,6 +165,14 @@ internal class SakuraReadGuard {
         }
         return count
     }
+}
+
+// The message carries only a clock time in GMT-3; locks last up to about 3 hours.
+internal fun rateLimitWaitMillis(message: String?, nowEpochMs: Long): Long {
+    val (hour, minute) = RELEASE_TIME_REGEX.find(sanitizeServerMessage(message))?.destructured ?: return RATE_LIMIT_BREAKER_MS
+    val releaseMs = hour.toLong() * 3_600_000L + minute.toLong() * 60_000L
+    val waitMs = (releaseMs - (nowEpochMs - GMT3_OFFSET_MS)).mod(ONE_DAY_MS)
+    return if (waitMs > MAX_LOCK_MS) RATE_LIMIT_BREAKER_MS else waitMs + RELEASE_MARGIN_MS
 }
 
 internal fun sanitizeServerMessage(raw: String?, maxLen: Int = 200): String {
