@@ -1,7 +1,8 @@
 package eu.kanade.tachiyomi.extension.pt.sakuramangas
 
 import android.webkit.CookieManager
-import keiyoushi.utils.runWebViewBlocking
+import keiyoushi.utils.runWebView
+import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
@@ -42,29 +43,36 @@ internal class SakuraChallengeInterceptor : Interceptor {
         val requestUa = request.header(USER_AGENT_HEADER).orEmpty()
         try {
             val previous = clearance(origin)
-            runWebViewBlocking<Unit>(chain.call(), TIMEOUT) {
-                if (requestUa.isNotBlank()) {
-                    userAgent = requestUa
-                }
-                if (originMatchedHeaderSupported) {
-                    val rules = SakuraWebViewHeader.originRulesFor(origin).ifEmpty { setOf(origin) }
-                    try {
-                        setOriginMatchedHeader("X-Requested-With", "", rules)
-                    } catch (e: IllegalArgumentException) {
-                        if (rules.size > 1) {
-                            setOriginMatchedHeader("X-Requested-With", "", setOf(origin))
-                        } else {
-                            throw e
+            // Not runWebViewBlocking: its watcher.cancel() is a static call on the Job interface, which dex2jar
+            // (Suwayomi) turns into IncompatibleClassChangeError.
+            runBlocking {
+                runWebView<Unit>(TIMEOUT) {
+                    if (requestUa.isNotBlank()) {
+                        userAgent = requestUa
+                    }
+                    if (originMatchedHeaderSupported) {
+                        val rules = SakuraWebViewHeader.originRulesFor(origin).ifEmpty { setOf(origin) }
+                        try {
+                            setOriginMatchedHeader("X-Requested-With", "", rules)
+                        } catch (e: IllegalArgumentException) {
+                            if (rules.size > 1) {
+                                setOriginMatchedHeader("X-Requested-With", "", setOf(origin))
+                            } else {
+                                throw e
+                            }
                         }
                     }
-                }
-                poll(POLL_INTERVAL) {
-                    val current = clearance(origin)
-                    if (current != null && current != previous) {
-                        resolve(Unit)
+                    poll(POLL_INTERVAL) {
+                        if (chain.call().isCanceled()) {
+                            reject(IOException("Canceled")) // repo-rules: allow own-exception - OkHttp reports a canceled call as IOException
+                        }
+                        val current = clearance(origin)
+                        if (current != null && current != previous) {
+                            resolve(Unit)
+                        }
                     }
+                    loadUrl(targetUrl)
                 }
-                loadUrl(targetUrl)
             }
             CookieManager.getInstance().flush()
             if (clearance(origin) == null) {
