@@ -216,13 +216,16 @@ abstract class SakuraMangas : KeiSource() {
             ?: return emptyList()
         val subtoken = doc.selectFirst("meta[subtoken]")?.attr("subtoken")?.takeIf(String::isNotBlank)
             ?: return emptyList()
-        val polyRaw = doc.selectFirst("meta[name=poly-auth]")?.attr("content")
-        val polyHeaders = decodeV4(polyRaw)?.parseAs<PolyAuthDto>()?.toHeaderMap().orEmpty()
+        val polyHeaders = readerImageHeaders(doc) ?: run {
+            Log.w(LOG_TAG, "kumo-seal did not open ($normPath)")
+            throw HttpException(502)
+        }
 
         val h1 = parseHydraChallengeJson(challenge)?.parseAs<HydraChallengeDto>() ?: return emptyList()
         val kaguyaFile = h1.kaguyaWorker?.takeIf(String::isNotBlank) ?: return emptyList()
 
-        val (hydraSrc, kaguyaSrc) = coroutineScope {
+        val wire = readerWire(doc)
+        val (hydra, kaguya) = coroutineScope {
             val h = async { fetchWorkerScript("__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl) }
             val k = async { fetchWorkerScript("__kaguya/$kaguyaFile.js?transport=3", pageUrl) }
             h.await() to k.await()
@@ -238,10 +241,12 @@ abstract class SakuraMangas : KeiSource() {
             touchPrimary = DEFAULT_TOUCH_PRIMARY,
         ).toJsonString()
 
-        val (proof, signalInner) = workerBridge.prepareChapterRead(
-            hydraSrc = hydraSrc,
+        val prepared = workerBridge.prepareChapterRead(
+            hydraSrc = hydra.source,
+            hydraUrl = hydra.url,
             hydraFile = "${h1.workerFile}.js",
-            kaguyaSrc = kaguyaSrc,
+            kaguyaSrc = kaguya.source,
+            kaguyaUrl = kaguya.url,
             kaguyaFile = "$kaguyaFile.js",
             challenge = challenge,
             algorithm = h1.algorithm,
@@ -253,7 +258,8 @@ abstract class SakuraMangas : KeiSource() {
             throw HttpException(502)
         }
 
-        val clientSignalPayload = tsukiSeal(signalInner, signalKey, 0, challenge)
+        val proof = prepared.proof
+        val clientSignalPayload = sealEnvelope(wire, prepared.signalInner, signalKey, 0, challenge)
         val readHeaders = headersBuilder()
             .set("X-Client-Signature", CHAPTER_CLIENT_SIG)
             .set("X-Verification-Key-1", CHAPTER_VERIFY_KEY_1)
@@ -267,9 +273,10 @@ abstract class SakuraMangas : KeiSource() {
             .add("token", token)
             .add("reader_state", "")
             .add("client_signal_payload", clientSignalPayload)
-            .add("wire", "TK1")
+            .add("wire", wire)
             .add("proof", proof)
             .add("challenge", challenge)
+            .addProbe(prepared.probe)
             .build()
 
         paceChapterRead(normPath)
@@ -297,8 +304,10 @@ abstract class SakuraMangas : KeiSource() {
                 subtoken = subtoken,
                 challenge = challenge,
                 proof = proof,
+                probe = prepared.probe,
+                wire = wire,
                 signalKey = signalKey,
-                kaguyaSrc = kaguyaSrc,
+                kaguya = kaguya,
                 kaguyaFile = kaguyaFile,
                 readHeaders = readHeaders,
                 ua = ua,
@@ -325,7 +334,8 @@ abstract class SakuraMangas : KeiSource() {
         }
 
         val manifestJson = workerBridge.openChapterManifest(
-            kaguyaSrc = kaguyaSrc,
+            kaguyaSrc = kaguya.source,
+            kaguyaUrl = kaguya.url,
             kaguyaFile = "$kaguyaFile.js",
             y1 = y1,
             subtoken = subtoken,
@@ -523,8 +533,8 @@ abstract class SakuraMangas : KeiSource() {
         val h1 = parseHydraChallengeJson(challenge)?.parseAs<HydraChallengeDto>()
             ?: throw HttpException(502)
 
-        val hydraSrc = fetchWorkerScript("__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl)
-        val proof = workerBridge.solveHydra(hydraSrc, "${h1.workerFile}.js", challenge, h1.algorithm, ua)
+        val hydra = fetchWorkerScript("__hydra/${h1.surface}/${h1.workerFile}.js?transport=3", pageUrl)
+        val hydraProof = workerBridge.solveHydra(hydra.source, hydra.url, "${h1.workerFile}.js", challenge, h1.algorithm, ua)
             ?: throw HttpException(502)
 
         return MangaContext(
@@ -533,7 +543,8 @@ abstract class SakuraMangas : KeiSource() {
             mangaId = mangaId,
             csrf = csrf,
             challenge = challenge,
-            proof = proof,
+            proof = hydraProof.proof,
+            probe = hydraProof.probe,
         )
     }
 
@@ -576,8 +587,10 @@ abstract class SakuraMangas : KeiSource() {
         subtoken: String,
         challenge: String,
         proof: String,
+        probe: String,
+        wire: String,
         signalKey: String,
-        kaguyaSrc: String,
+        kaguya: WorkerScript,
         kaguyaFile: String,
         readHeaders: Headers,
         ua: String,
@@ -595,7 +608,8 @@ abstract class SakuraMangas : KeiSource() {
             }
 
             val capJson = workerBridge.openCaptchaChallenge(
-                kaguyaSrc = kaguyaSrc,
+                kaguyaSrc = kaguya.source,
+                kaguyaUrl = kaguya.url,
                 kaguyaFile = "$kaguyaFile.js",
                 y1 = capY1,
                 subtoken = subtoken,
@@ -653,7 +667,9 @@ abstract class SakuraMangas : KeiSource() {
             ).toJsonString()
 
             val (captchaInner, verifySignalInner) = workerBridge.sealCaptchaVerify(
-                kaguyaSrc = kaguyaSrc,
+                kaguyaSrc = kaguya.source,
+                kaguyaUrl = kaguya.url,
+                challenge = challenge,
                 kaguyaFile = "$kaguyaFile.js",
                 captchaJson = verifyJson,
                 captchaKeyB64 = capPayload.k,
@@ -665,8 +681,8 @@ abstract class SakuraMangas : KeiSource() {
                 throw HttpException(429)
             }
 
-            val captchaPayloadSealed = tsukiSeal(captchaInner, capKeyLatin1, 0, challenge)
-            val verifySignalSealed = tsukiSeal(verifySignalInner, signalKey, 0, challenge)
+            val captchaPayloadSealed = sealEnvelope(wire, captchaInner, capKeyLatin1, 0, challenge)
+            val verifySignalSealed = sealEnvelope(wire, verifySignalInner, signalKey, 0, challenge)
             val verifyBody = FormBody.Builder()
                 .add("action", "captcha_verify")
                 .add("chapter_id", chapterIdStr)
@@ -675,9 +691,10 @@ abstract class SakuraMangas : KeiSource() {
                 .add("captcha_token", capPayload.t)
                 .add("captcha_payload", captchaPayloadSealed)
                 .add("client_signal_payload", verifySignalSealed)
-                .add("wire", "TK1")
+                .add("wire", wire)
                 .add("proof", proof)
                 .add("challenge", challenge)
+                .addProbe(probe)
                 .build()
 
             val verifyRaw = client.post(
@@ -751,6 +768,7 @@ abstract class SakuraMangas : KeiSource() {
                 .add("manga_id", currentCtx.mangaId)
                 .add("proof", currentCtx.proof)
                 .add("challenge", currentCtx.challenge)
+                .addProbe(currentCtx.probe)
                 .build()
             val resp = client.post(
                 "$baseUrl/dist/sakura/models/manga/..__obf__manga_info.php",
@@ -795,6 +813,7 @@ abstract class SakuraMangas : KeiSource() {
                 .add("limit", CHAPTER_PAGE_SIZE.toString())
                 .add("proof", currentCtx.proof)
                 .add("challenge", currentCtx.challenge)
+                .addProbe(currentCtx.probe)
                 .build()
             val resp = client.post(
                 "$baseUrl/dist/sakura/models/manga/..__obf__manga_capitulos.php",
@@ -863,7 +882,7 @@ abstract class SakuraMangas : KeiSource() {
         return decoded
     }
 
-    private suspend fun fetchWorkerScript(relativePath: String, referer: String): String {
+    private suspend fun fetchWorkerScript(relativePath: String, referer: String): WorkerScript {
         val workerHeaders = headersBuilder()
             .set("Accept", "*/*")
             .set("Sec-Fetch-Dest", "worker")
@@ -885,13 +904,20 @@ abstract class SakuraMangas : KeiSource() {
                 val body = resp.body.bytes().decodeToString()
                 if (isValidWorkerScript(resp.code, lastCt, body)) {
                     preferredWorkerBase = base
-                    return body
+                    return WorkerScript(url, body)
                 }
             }
         }
         Log.w(LOG_TAG, "fetchWorkerScript failed ($relativePath): lastCode=$lastCode ct=$lastCt")
         throw HttpException(502)
     }
+
+    private fun FormBody.Builder.addProbe(probe: String): FormBody.Builder = apply {
+        // Only the VMIE Hydra returns a probe, and its proof is refused without it.
+        if (probe.isNotEmpty()) add("probe", probe)
+    }
+
+    private class WorkerScript(val url: String, val source: String)
 
     private fun Response.sentUserAgent(): String {
         val uaName = "User-Agent" // repo-rules: allow hardcoded-user-agent - read runtime UA for Hydra
@@ -907,6 +933,7 @@ abstract class SakuraMangas : KeiSource() {
         val csrf: String,
         val challenge: String,
         val proof: String,
+        val probe: String,
     )
 
     private class ChapterMediaContext(

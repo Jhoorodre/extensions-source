@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.pt.sakuramangas
 
+import android.net.Uri
 import android.util.Log
 import android.webkit.WebResourceResponse
 import keiyoushi.utils.parseAs
@@ -21,64 +22,72 @@ internal class SakuraWorkerBridge(
     private val noRedirectClient by lazy { client.newBuilder().followRedirects(false).build() }
     suspend fun solveHydra(
         hydraSrc: String,
+        hydraUrl: String,
         hydraFile: String,
         challenge: String,
         algorithm: String,
         userAgent: String,
-    ): String? {
+    ): HydraProof? {
         val html = buildHydraHtml(
             hydraSrc = hydraSrc,
+            hydraUrl = hydraUrl,
             hydraFile = hydraFile,
             challenge = challenge,
             algorithm = algorithm,
             userAgent = userAgent,
             kaguyaSrc = null,
+            kaguyaUrl = null,
             kaguyaFile = null,
             signalJson = null,
             signalKey = null,
         )
-        val raw = runBridgeHtml(html, userAgent, proxyWorkers = false) ?: return null
+        val raw = runBridgeHtml(html, userAgent, mapOf(hydraUrl to hydraSrc)) ?: return null
         val res = runCatching { raw.parseAs<HydraBridgeResultDto>() }.getOrNull()
         if (res == null || !res.ok || res.proof.isNullOrEmpty()) {
             Log.w(BRIDGE_TAG, "solveHydra failed: raw=${raw.take(240)}")
             return null
         }
-        return res.proof
+        return HydraProof(res.proof, res.probe.orEmpty())
     }
 
     suspend fun prepareChapterRead(
         hydraSrc: String,
+        hydraUrl: String,
         hydraFile: String,
         kaguyaSrc: String,
+        kaguyaUrl: String,
         kaguyaFile: String,
         challenge: String,
         algorithm: String,
         signalJson: String,
         signalKey: String,
         userAgent: String,
-    ): Pair<String, String>? {
+    ): PreparedRead? {
         val html = buildHydraHtml(
             hydraSrc = hydraSrc,
+            hydraUrl = hydraUrl,
             hydraFile = hydraFile,
             challenge = challenge,
             algorithm = algorithm,
             userAgent = userAgent,
             kaguyaSrc = kaguyaSrc,
+            kaguyaUrl = kaguyaUrl,
             kaguyaFile = kaguyaFile,
             signalJson = signalJson,
             signalKey = signalKey,
         )
-        val raw = runBridgeHtml(html, userAgent, proxyWorkers = false) ?: return null
+        val raw = runBridgeHtml(html, userAgent, mapOf(hydraUrl to hydraSrc, kaguyaUrl to kaguyaSrc)) ?: return null
         val res = runCatching { raw.parseAs<HydraBridgeResultDto>() }.getOrNull()
         if (res == null || !res.ok || res.proof.isNullOrEmpty() || res.signalInner.isNullOrEmpty()) {
             Log.w(BRIDGE_TAG, "prepareChapterRead failed: raw=${raw.take(240)}")
             return null
         }
-        return res.proof to res.signalInner
+        return PreparedRead(res.proof, res.probe.orEmpty(), res.signalInner)
     }
 
     suspend fun openChapterManifest(
         kaguyaSrc: String,
+        kaguyaUrl: String,
         kaguyaFile: String,
         y1: String,
         subtoken: String,
@@ -89,6 +98,7 @@ internal class SakuraWorkerBridge(
     ): String? {
         val html = buildManifestHtml(
             kaguyaSrc = kaguyaSrc,
+            kaguyaUrl = kaguyaUrl,
             kaguyaFile = kaguyaFile,
             y1 = y1,
             subtoken = subtoken,
@@ -97,7 +107,7 @@ internal class SakuraWorkerBridge(
             encryptedUrls = encryptedUrls,
             userAgent = userAgent,
         )
-        val raw = runBridgeHtml(html, userAgent, proxyWorkers = true) ?: return null
+        val raw = runBridgeHtml(html, userAgent, mapOf(kaguyaUrl to kaguyaSrc)) ?: return null
         val res = runCatching { raw.parseAs<ManifestBridgeResultDto>() }.getOrNull()
         if (res == null || !res.ok || res.manifestJson.isNullOrEmpty()) {
             Log.w(BRIDGE_TAG, "openChapterManifest failed: raw=${raw.take(240)}")
@@ -108,6 +118,7 @@ internal class SakuraWorkerBridge(
 
     suspend fun openCaptchaChallenge(
         kaguyaSrc: String,
+        kaguyaUrl: String,
         kaguyaFile: String,
         y1: String,
         subtoken: String,
@@ -117,6 +128,7 @@ internal class SakuraWorkerBridge(
         userAgent: String,
     ): String? = openChapterManifest(
         kaguyaSrc = kaguyaSrc,
+        kaguyaUrl = kaguyaUrl,
         kaguyaFile = kaguyaFile,
         y1 = y1,
         subtoken = subtoken,
@@ -128,6 +140,8 @@ internal class SakuraWorkerBridge(
 
     suspend fun sealCaptchaVerify(
         kaguyaSrc: String,
+        kaguyaUrl: String,
+        challenge: String,
         kaguyaFile: String,
         captchaJson: String,
         captchaKeyB64: String,
@@ -137,6 +151,8 @@ internal class SakuraWorkerBridge(
     ): Pair<String, String>? {
         val html = buildCaptchaSealHtml(
             kaguyaSrc = kaguyaSrc,
+            kaguyaUrl = kaguyaUrl,
+            challenge = challenge,
             kaguyaFile = kaguyaFile,
             captchaJson = captchaJson,
             captchaKeyB64 = captchaKeyB64,
@@ -144,7 +160,7 @@ internal class SakuraWorkerBridge(
             signalKey = signalKey,
             userAgent = userAgent,
         )
-        val raw = runBridgeHtml(html, userAgent, proxyWorkers = false) ?: return null
+        val raw = runBridgeHtml(html, userAgent, mapOf(kaguyaUrl to kaguyaSrc)) ?: return null
         val res = runCatching { raw.parseAs<CaptchaSealBridgeResultDto>() }.getOrNull()
         if (res == null || !res.ok || res.captchaInner.isNullOrEmpty() || res.signalInner.isNullOrEmpty()) {
             Log.w(BRIDGE_TAG, "sealCaptchaVerify failed: raw=${raw.take(240)}")
@@ -153,7 +169,9 @@ internal class SakuraWorkerBridge(
         return res.captchaInner to res.signalInner
     }
 
-    private suspend fun runBridgeHtml(html: String, userAgent: String, proxyWorkers: Boolean): String? {
+    // `scripts` are the workers already downloaded: the page's `new Worker` gets them from memory.
+    private suspend fun runBridgeHtml(html: String, userAgent: String, scripts: Map<String, String>): String? {
+        val scriptsByPath = scripts.mapKeys { it.key.toHttpUrl().encodedPath }
         val bridgeUrl = "$baseUrl$BRIDGE_PATH"
         val baseHost = baseUrl.toHttpUrl().host
         return runCatching {
@@ -172,7 +190,16 @@ internal class SakuraWorkerBridge(
                             mapOf("Cache-Control" to "no-store"),
                             html.byteInputStream(),
                         )
-                        proxyWorkers && req.url.host == baseHost && path.startsWith("/dist/sakura/") -> proxyRequest(req, noRedirectClient) {
+                        req.url.host == baseHost && path == SORA_PATH -> soraResponse(req.url)
+                        req.url.host == baseHost && path in scriptsByPath -> WebResourceResponse(
+                            "application/javascript",
+                            "UTF-8",
+                            200,
+                            "OK",
+                            mapOf("Cache-Control" to "no-store"),
+                            scriptsByPath.getValue(path).byteInputStream(),
+                        )
+                        req.url.host == baseHost && path.startsWith("/dist/sakura/") -> proxyRequest(req, noRedirectClient) {
                             header("Accept", "*/*")
                             header("Sec-Fetch-Dest", "worker")
                             header("Sec-Fetch-Mode", "same-origin")
@@ -198,33 +225,54 @@ internal class SakuraWorkerBridge(
         }.getOrNull()
     }
 
+    private fun soraResponse(url: Uri): WebResourceResponse {
+        val plain = soraOpen(
+            url.getQueryParameter("d").orEmpty(),
+            url.getQueryParameter("k").orEmpty(),
+            url.getQueryParameter("m")?.toIntOrNull() ?: 0,
+            url.getQueryParameter("c").orEmpty(),
+        )
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            if (plain == null) 404 else 200,
+            if (plain == null) "Not Found" else "OK",
+            mapOf("Cache-Control" to "no-store"),
+            plain.orEmpty().byteInputStream(),
+        )
+    }
+
     private fun String?.toSafeJsJson(): String = toJsonString().replace("</", "<\\/")
 
     private fun buildHydraHtml(
         hydraSrc: String,
+        hydraUrl: String,
         hydraFile: String,
         challenge: String,
         algorithm: String,
         userAgent: String,
         kaguyaSrc: String?,
+        kaguyaUrl: String?,
         kaguyaFile: String?,
         signalJson: String?,
         signalKey: String?,
     ): String = """
         <!DOCTYPE html><html><head><link rel="icon" href="data:,"></head><body><script>
         $WORKER_BOOT_JS
+        $VMIE_JS
         (async () => {
           try {
             const ua = ${userAgent.toSafeJsJson()};
-            const hydra = bootWorker(${hydraSrc.toSafeJsJson()}, ${hydraFile.toSafeJsJson()}, ua);
-            const proof = await hydra.prove(${challenge.toSafeJsJson()}, ua, ${algorithm.toSafeJsJson()});
+            const challenge = ${challenge.toSafeJsJson()};
+            const hydra = loadHydra(${hydraSrc.toSafeJsJson()}, ${hydraUrl.toSafeJsJson()}, ${hydraFile.toSafeJsJson()}, ua, challenge, ${algorithm.toSafeJsJson()});
+            const { proof, probe } = await hydra.prove();
             let signalInner = null;
             const kSrc = ${kaguyaSrc.toSafeJsJson()};
             if (kSrc) {
-              const kaguya = bootWorker(kSrc, ${kaguyaFile.toSafeJsJson()}, ua);
+              const kaguya = loadKaguya(kSrc, ${kaguyaUrl.toSafeJsJson()}, ${kaguyaFile.toSafeJsJson()}, ua, challenge);
               signalInner = await kaguya.encryptInner(${signalJson.toSafeJsJson()}, ${signalKey.toSafeJsJson()}, 0);
             }
-            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: true, proof, signalInner }));
+            window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: true, proof, probe, signalInner }));
           } catch (e) {
             window.$BRIDGE_NAME.postMessage(JSON.stringify({ ok: false, error: String(e && e.message || e) + (e && e.stack ? " | " + String(e.stack).slice(0, 180) : "") }));
           }
@@ -234,6 +282,7 @@ internal class SakuraWorkerBridge(
 
     private fun buildManifestHtml(
         kaguyaSrc: String,
+        kaguyaUrl: String,
         kaguyaFile: String,
         y1: String,
         subtoken: String,
@@ -244,6 +293,7 @@ internal class SakuraWorkerBridge(
     ): String = """
         <!DOCTYPE html><html><head><link rel="icon" href="data:,"></head><body><script>
         $WORKER_BOOT_JS
+        $VMIE_JS
         $TSUKI_OPEN_JS
         $YGGDRASIL_DECIPHER_JS
         (async () => {
@@ -251,12 +301,12 @@ internal class SakuraWorkerBridge(
             const ua = ${userAgent.toSafeJsJson()};
             const challenge = ${challenge.toSafeJsJson()};
             const ephemKey = await decipherYggdrasil(${y1.toSafeJsJson()}, ${subtoken.toSafeJsJson()}, ${baseUrl.toSafeJsJson()});
-            const kaguya = bootWorker(${kaguyaSrc.toSafeJsJson()}, ${kaguyaFile.toSafeJsJson()}, ua);
-            const innerImg = tsukiOpen(${encryptedImageKey.toSafeJsJson()}, ephemKey, 1, challenge);
-            if (innerImg === null) throw new Error("tsuki_img_failed");
+            const kaguya = loadKaguya(${kaguyaSrc.toSafeJsJson()}, ${kaguyaUrl.toSafeJsJson()}, ${kaguyaFile.toSafeJsJson()}, ua, challenge);
+            const innerImg = await openOuter(${encryptedImageKey.toSafeJsJson()}, ephemKey, 1, challenge);
+            if (innerImg === null) throw new Error("outer_img_failed");
             const imgKey = await kaguya.decryptInner(innerImg, ephemKey, 1);
-            const innerUrls = tsukiOpen(${encryptedUrls.toSafeJsJson()}, imgKey, 0, challenge);
-            if (innerUrls === null) throw new Error("tsuki_urls_failed");
+            const innerUrls = await openOuter(${encryptedUrls.toSafeJsJson()}, imgKey, 0, challenge);
+            if (innerUrls === null) throw new Error("outer_urls_failed");
             const manifestLatin1 = await kaguya.decryptInner(innerUrls, imgKey, 0);
             const bytes = new Uint8Array(manifestLatin1.length);
             for (let i = 0; i < manifestLatin1.length; i++) bytes[i] = manifestLatin1.charCodeAt(i) & 0xff;
@@ -271,6 +321,8 @@ internal class SakuraWorkerBridge(
 
     private fun buildCaptchaSealHtml(
         kaguyaSrc: String,
+        kaguyaUrl: String,
+        challenge: String,
         kaguyaFile: String,
         captchaJson: String,
         captchaKeyB64: String,
@@ -280,10 +332,11 @@ internal class SakuraWorkerBridge(
     ): String = """
         <!DOCTYPE html><html><head><link rel="icon" href="data:,"></head><body><script>
         $WORKER_BOOT_JS
+        $VMIE_JS
         (async () => {
           try {
             const ua = ${userAgent.toSafeJsJson()};
-            const kaguya = bootWorker(${kaguyaSrc.toSafeJsJson()}, ${kaguyaFile.toSafeJsJson()}, ua);
+            const kaguya = loadKaguya(${kaguyaSrc.toSafeJsJson()}, ${kaguyaUrl.toSafeJsJson()}, ${kaguyaFile.toSafeJsJson()}, ua, ${challenge.toSafeJsJson()});
             const capKey = atob(${captchaKeyB64.toSafeJsJson()});
             const captchaInner = await kaguya.encryptInner(${captchaJson.toSafeJsJson()}, capKey, 0);
             const signalInner = await kaguya.encryptInner(${signalJson.toSafeJsJson()}, ${signalKey.toSafeJsJson()}, 0);
@@ -295,6 +348,10 @@ internal class SakuraWorkerBridge(
         </script></body></html>
     """.trimIndent()
 }
+
+internal class HydraProof(val proof: String, val probe: String)
+
+internal class PreparedRead(val proof: String, val probe: String, val signalInner: String)
 
 private const val WORKER_BOOT_JS = """
 function bootWorker(src, fileName, userAgent) {

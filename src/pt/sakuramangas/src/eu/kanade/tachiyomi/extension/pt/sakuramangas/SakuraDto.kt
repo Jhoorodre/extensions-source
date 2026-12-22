@@ -87,6 +87,11 @@ class PolyAuthDto(
 )
 
 @Serializable
+class KumoSealDto(
+    val headers: List<List<String>>,
+)
+
+@Serializable
 class ClientSignalDto(
     val cid: Long,
     val ts: Long,
@@ -168,6 +173,7 @@ class HydraBridgeResultDto(
     val ok: Boolean = false,
     val proof: String? = null,
     val signalInner: String? = null,
+    val probe: String? = null,
 )
 
 @Serializable
