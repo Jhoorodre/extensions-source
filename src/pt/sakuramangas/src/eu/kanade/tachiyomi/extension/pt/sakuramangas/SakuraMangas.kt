@@ -261,26 +261,13 @@ abstract class SakuraMangas : KeiSource() {
 
         val proof = prepared.proof
         val clientSignalPayload = sealEnvelope(wire, prepared.signalInner, signalKey, 0, challenge)
-        val readHeaders = headersBuilder()
-            .set("X-Client-Signature", CHAPTER_CLIENT_SIG)
-            .set("X-Verification-Key-1", CHAPTER_VERIFY_KEY_1)
-            .set("X-Verification-Key-2", CHAPTER_VERIFY_KEY_2)
-            .set("X-CSRF-Token", csrf)
-            .set("X-Requested-With", "XMLHttpRequest")
-            .build()
-        val readBody = FormBody.Builder()
-            .add("action", "read")
-            .add("chapter_id", chapterIdStr)
-            .add("token", token)
-            .add("reader_state", "")
-            .add("client_signal_payload", clientSignalPayload)
-            .add("wire", wire)
-            .add("proof", proof)
-            .add("challenge", challenge)
-            .addProbe(prepared.probe)
-            .build()
+        val readHeaders = chapterApiHeaders(headersBuilder(), CHAPTER_CLIENT_SIG, CHAPTER_VERIFY_KEY_1, CHAPTER_VERIFY_KEY_2, csrf)
+        val readBody = chapterReadBody(chapterIdStr, token, clientSignalPayload, wire, proof, prepared.probe, challenge)
 
         paceChapterRead(normPath)
+        // The site's reader asks for the chapter info right before the read; the answer is not needed.
+        val infoBody = chapterInfoBody(chapterIdStr, token, wire, proof, prepared.probe, challenge)
+        client.post("$baseUrl$CHAPTER_INFO_PATH", readHeaders, Fetch.XHR.from(pageUrl), infoBody, ensureSuccess = false).close()
         val readRaw = client.post(
             "$baseUrl$CHAPTER_READ_PATH",
             readHeaders,

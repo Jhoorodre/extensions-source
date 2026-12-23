@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.pt.sakuramangas
 
 internal const val CHAPTER_READ_PATH = "/dist/sakura/models/capitulo/__xtron__capitulos__read.php"
+internal const val CHAPTER_INFO_PATH = "/dist/sakura/models/capitulo/__xtron__capitulos__info.php"
 internal const val WORKER_BASE_WORKERS = "/dist/sakura/workers/"
 internal const val WORKER_BASE_LEGACY = "/dist/sakura/"
 internal const val DEFAULT_TOUCH_PRIMARY = true
