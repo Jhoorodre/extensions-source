@@ -46,11 +46,12 @@ internal class SakuraChallengeInterceptor : Interceptor {
             // Not runWebViewBlocking: its watcher.cancel() is a static call on the Job interface, which dex2jar
             // (Suwayomi) turns into IncompatibleClassChangeError.
             runBlocking {
+                val patched = SakuraWebViewPatch.await()
                 runWebView<Unit>(TIMEOUT) {
                     if (requestUa.isNotBlank()) {
                         userAgent = requestUa
                     }
-                    if (originMatchedHeaderSupported) {
+                    if (!patched && originMatchedHeaderSupported) {
                         val rules = SakuraWebViewHeader.originRulesFor(origin).ifEmpty { setOf(origin) }
                         try {
                             setOriginMatchedHeader("X-Requested-With", "", rules)

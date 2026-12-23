@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Sakura Mangás"
-    versionCode = 15
+    versionCode = 16
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 
@@ -37,6 +37,7 @@ tasks.configureEach {
 }
 
 dependencies {
+    implementation(project(":lib:webviewpatch"))
     testImplementation(libs.bundles.common)
     testImplementation(libs.tachiyomi.lib.v16)
     testImplementation(libs.junit)

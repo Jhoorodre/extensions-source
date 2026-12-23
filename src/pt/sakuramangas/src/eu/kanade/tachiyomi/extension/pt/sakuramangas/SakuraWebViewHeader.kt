@@ -40,6 +40,10 @@ internal object SakuraWebViewHeader {
         runCatching {
             scope.launch {
                 try {
+                    if (SakuraWebViewPatch.await()) {
+                        configuredOrigins.addAll(rules)
+                        return@launch
+                    }
                     runWebView<Unit>(timeout = 5.seconds) {
                         if (originMatchedHeaderSupported) {
                             try {

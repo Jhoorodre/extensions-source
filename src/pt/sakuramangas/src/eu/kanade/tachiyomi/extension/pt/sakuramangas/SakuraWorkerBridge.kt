@@ -175,6 +175,8 @@ internal class SakuraWorkerBridge(
         val bridgeUrl = "$baseUrl$BRIDGE_PATH"
         val baseHost = baseUrl.toHttpUrl().host
         return runCatching {
+            // Before any WebView load: the app's WebViews share one renderer
+            SakuraWebViewPatch.await()
             runWebView<String>(timeout = 30.seconds) {
                 if (userAgent.isNotBlank()) {
                     this.userAgent = userAgent

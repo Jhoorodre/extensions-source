@@ -728,7 +728,8 @@ suspend fun <T> runWebView(
             throw WebViewTimeoutException(timeout)
         }
     } finally {
-        configuring?.cancel()
+        // Not cancel(): dex2jar (Suwayomi) breaks the static call for its default argument
+        configuring?.cancel(null)
         scope.destroyed = true
         runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
         webView.stopLoading()
