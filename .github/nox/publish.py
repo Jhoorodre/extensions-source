@@ -102,7 +102,7 @@ def main(artifacts, out, fingerprint_of=apksigner_fingerprint):
         entries = merge_index(entries, make_entry(info, apk.name))
     index_file.write_text(json.dumps(entries, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    meta = {"name": "Nox Extensions", "shortName": "NOX", "website": WEBSITE, "signingKeyFingerprint": fingerprint}
+    meta = {"name": "Teste", "shortName": "TESTE", "website": WEBSITE, "signingKeyFingerprint": fingerprint}
     (out / "repo.json").write_text(json.dumps({"meta": meta}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
